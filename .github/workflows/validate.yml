@@ -1,6 +1,8 @@
 name: Validate mining and PGO
 
 on:
+  push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -13,4 +15,4 @@ permissions:
 
 jobs:
   validation:
-    uses: SatoshiAndKin/create2-salt-miner/.github/workflows/validate-reviewed-linux.yml@b491070685f5b077721ee912ab93cc1958ae1ae0
+    uses: ./.github/workflows/validate-reviewed-linux.yml

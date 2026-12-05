@@ -10,8 +10,8 @@ jobs:
   linux:
     if: github.repository == 'SatoshiAndKin/create2-salt-miner'
     runs-on:
-      group: ski-ci-public-linux
-      labels: ski-kvm-public-build
+      group: ski-ci-public-tests
+      labels: ski-kvm-public-tests-large
     container:
       image: docker.io/library/ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
     defaults:
@@ -29,11 +29,16 @@ jobs:
             build-essential ca-certificates curl git ocl-icd-opencl-dev \
             pkg-config pocl-opencl-icd python3 xz-utils zstd
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the exact event revision
+        run: test "$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Install pinned Rust in the job container
         run: |
           set -euo pipefail
           installer="$RUNNER_TEMP/rustup-init"
-          curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+          curl --fail --silent --show-error --location --retry 2 --retry-all-errors --retry-delay 2 --connect-timeout 10 --max-time 120 --proto '=https' \
             https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init \
             --output "$installer"
           printf '%s  %s\n' '4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10' "$installer" | sha256sum --check
@@ -68,12 +73,15 @@ jobs:
   windows-cross:
     if: github.repository == 'SatoshiAndKin/create2-salt-miner'
     runs-on:
-      group: ski-ci-public-linux
-      labels: ski-kvm-public-build
+      group: ski-ci-public-tests
+      labels: ski-kvm-public-tests-large
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify the exact event revision
+        run: test "$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Place Rust toolchain data in the shared workspace volume
         run: |
           set -euo pipefail
