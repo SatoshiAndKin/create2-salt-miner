@@ -50,6 +50,15 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-pgo,cargo-nextest,cargo-deny
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          key: linux-opencl
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
       - name: Validate Rust and native OpenCL mining
         run: |
           export PATH="$CARGO_HOME/bin:$PATH"
@@ -60,6 +69,9 @@ jobs:
           cargo deny check
           python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Build with a fresh Linux PGO profile
+        # Keep generated PGO data outside the cached Cargo target directory.
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/linux-pgo-target
         run: |
           export PATH="$CARGO_HOME/bin:$PATH"
           just pgo-release
@@ -67,8 +79,8 @@ jobs:
         with:
           name: linux-pgo
           path: |
-            target/x86_64-unknown-linux-gnu/release/salty
-            target/pgo-profiles/*.profdata
+            ${{ runner.temp }}/linux-pgo-target/x86_64-unknown-linux-gnu/release/salty
+            ${{ runner.temp }}/linux-pgo-target/pgo-profiles/*.profdata
 
   windows-cross:
     if: github.repository == 'SatoshiAndKin/create2-salt-miner'
@@ -91,13 +103,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: x86_64-pc-windows-gnu
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          key: windows-gnu-cross-${{ hashFiles('Dockerfile.cross', 'OpenCL.def') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and load the Windows GNU cross image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.cross
+          platforms: linux/amd64
+          tags: salty-windows-cross
+          load: true
+          cache-from: type=gha,scope=windows-gnu-cross-amd64,timeout=2m
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,scope=windows-gnu-cross-amd64,mode=max,ignore-error=true,timeout=2m' || '' }}
       - name: Check and build the Windows GNU target
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/windows-toolchain"
           cargo=$(rustup which --toolchain 1.98.0 cargo)
           test "${cargo#"$RUSTUP_HOME/toolchains/"}" != "$cargo"
-          docker build --platform linux/amd64 --file Dockerfile.cross --tag salty-windows-cross .
           run=(docker run --rm --user "$(id -u):$(id -g)"
             --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE"
             --mount "type=bind,src=$root,dst=$root"

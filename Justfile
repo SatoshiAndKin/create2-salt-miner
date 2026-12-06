@@ -181,6 +181,10 @@ _windows-setup:
     if ! command -v cross >/dev/null 2>&1; then
       cargo install cross --locked
     fi
+    if [[ "${WINDOWS_CROSS_IMAGE_PREBUILT:-0}" == 1 ]]; then
+      docker image inspect cross-custom-create-salt-miner:x86_64-pc-windows-gnu >/dev/null
+      exit
+    fi
     docker buildx build \
       --platform linux/amd64 \
       --tag cross-custom-create-salt-miner:x86_64-pc-windows-gnu \
