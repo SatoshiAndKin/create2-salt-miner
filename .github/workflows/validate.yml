@@ -2,7 +2,9 @@ name: Validate mining and PGO
 
 on:
   push:
-    branches: ['**']
+    branches:
+      - "**"
+      - "!main"
   pull_request:
   workflow_dispatch:
 
