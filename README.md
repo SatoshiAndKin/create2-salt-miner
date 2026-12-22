@@ -130,6 +130,32 @@ the measured attempts per second. Actual search times vary.
 
 Speed is measured in million attempts per second.
 
+### Estimated search times
+
+These are average times to find an address with at least the listed number
+of zero bytes anywhere in its 20 bytes. The first column of times uses a
+single M4 Max benchmark run. The second uses an example rate of 1.9 billion
+attempts per second.
+
+| At least this many zero bytes | M4 Max at 695.05 MH/s | Example at 1,900 MH/s |
+| ---------------------------: | -------------------: | -------------------: |
+| 1 | 19.1 ns | 6.99 ns |
+| 2 | 520 ns | 190 ns |
+| 3 | 22.3 µs | 8.14 µs |
+| 4 | 1.34 ms | 0.491 ms |
+| 5 | 107 ms | 39.2 ms |
+| 6 | 11.0 s | 4.01 s |
+| 7 | 23.3 min | 8.52 min |
+| 8 | 2.54 days | 22.3 hr |
+| 9 | 1.33 years | 178 days |
+| 10 | 309 years | 113 years |
+
+The estimates assume independent, uniformly distributed addresses and a
+steady search rate. Divide one by the probability of a match per attempt,
+then divide by the attempts per second. Startup and the wait for a batch
+to return a result add time. A full day of searching gives about a 33%
+chance of a score of 8 or higher at 695.05 MH/s and 66% at 1,900 MH/s.
+
 ## Acknowledgements
 
 This project is heavily inspired by 0age's `create2crunch`. The code for the OpenCL Kernel is taken from there and modified to work in this context.
