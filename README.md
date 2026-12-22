@@ -117,6 +117,9 @@ Run `salty bench` for warmed, completed hashes per second. The default
 solution writes, or `--zeros 0` to exercise the initial fallback workload.
 Compare the same inputs, worksize, warmup count, batch count, and target.
 The benchmark includes solution-buffer readback. Measure startup separately.
+It also prints the expected seconds to find an address with at least 1 to 10
+zero bytes anywhere. The estimates divide the average attempts per match by
+the measured attempts per second. Actual search times vary.
 
 | Platform          | Platform Type  | Speed |
 | ----------------- | -------------- | ----- |
