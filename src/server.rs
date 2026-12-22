@@ -1,9 +1,9 @@
 use std::{
     io::{Read, Write},
-    net::SocketAddr,
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_primitives::hex;
@@ -119,7 +119,7 @@ struct ErrorResponse {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(health, mine),
+    paths(health, mine, mine_idle),
     components(schemas(HealthResponse, MineRequest, MineResponse, ErrorResponse)),
     tags((name = "mining", description = "CREATE2 salt mining"))
 )]
@@ -138,6 +138,7 @@ pub async fn start_server(config: ServerConfig) -> Result<()> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/mine", post(mine))
+        .route("/mine/idle", post(mine_idle))
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .with_state(state);
 
@@ -158,13 +159,103 @@ pub async fn mine_remote(remote_server: &str, request: MineRequest) -> Result<Mi
         .wrap_err("remote mining request failed to join")?
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MiningFleet {
+    workers: Vec<FleetWorker>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FleetWorker {
+    server: String,
+    attempts_per_sec: u64,
+}
+
+pub async fn mine_on_fleet(fleet: MiningFleet, request: MineRequest) -> Result<MineResponse> {
+    tokio::task::spawn_blocking(move || mine_on_fleet_blocking(fleet, &request))
+        .await
+        .wrap_err("fleet mining request failed to join")?
+}
+
+fn mine_on_fleet_blocking(mut fleet: MiningFleet, request: &MineRequest) -> Result<MineResponse> {
+    if fleet.workers.is_empty()
+        || fleet
+            .workers
+            .iter()
+            .any(|worker| worker.attempts_per_sec == 0)
+    {
+        return Err(eyre!(
+            "configure at least one fleet worker and positive benchmark scores"
+        ));
+    }
+    fleet
+        .workers
+        .sort_by_key(|worker| std::cmp::Reverse(worker.attempts_per_sec));
+    let endpoints = fleet
+        .workers
+        .iter()
+        .map(|worker| {
+            let mut endpoint = remote_mine_endpoint(&worker.server)?;
+            let path = format!("{}/idle", endpoint.path());
+            endpoint.set_path(&path);
+            Ok(endpoint)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let body = serde_json::to_vec(request).wrap_err("failed to serialize mining request")?;
+    let mut rejected = Vec::new();
+    for endpoint in endpoints {
+        let (address, host_header) = remote_connection_parts(&endpoint)?;
+        let stream = address.to_socket_addrs().and_then(|addresses| {
+            let mut last_error = std::io::Error::other("no address found");
+            for address in addresses {
+                match TcpStream::connect_timeout(&address, Duration::from_secs(2)) {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => last_error = error,
+                }
+            }
+            Err(last_error)
+        });
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                rejected.push(format!("{endpoint}: {error}"));
+                continue;
+            }
+        };
+        // Once bytes have been sent, a broken connection may leave a durable job.
+        // Only a definite rejection allows another server to start this request.
+        let (status, response) = send_mine_request(&mut stream, &endpoint, &host_header, &body)
+            .wrap_err_with(|| format!("mining job may have been accepted by {endpoint}"))?;
+        if matches!(status, 404 | 409) {
+            rejected.push(format!("{endpoint}: HTTP {status}"));
+            continue;
+        }
+        let response = decode_mine_response(status, response)
+            .wrap_err_with(|| format!("mining request to {endpoint} failed"))?;
+        eprintln!("Mining response from {endpoint}");
+        return Ok(response);
+    }
+    Err(eyre!(
+        "no mining worker accepted the job: {}",
+        rejected.join(", ")
+    ))
+}
+
 fn mine_remote_blocking(remote_server: &str, request: &MineRequest) -> Result<MineResponse> {
     let endpoint = remote_mine_endpoint(remote_server)?;
     let body = serde_json::to_vec(request).wrap_err("failed to serialize mining request")?;
     let (connection_addr, host_header) = remote_connection_parts(&endpoint)?;
-
-    let mut stream = std::net::TcpStream::connect(&connection_addr)
+    let mut stream = TcpStream::connect(&connection_addr)
         .wrap_err_with(|| format!("failed to connect to remote mining server at {endpoint}"))?;
+    let (status, response) = send_mine_request(&mut stream, &endpoint, &host_header, &body)?;
+    decode_mine_response(status, response)
+}
+
+fn send_mine_request(
+    stream: &mut TcpStream,
+    endpoint: &Url,
+    host_header: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>)> {
     let request_head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         endpoint.path(),
@@ -176,7 +267,7 @@ fn mine_remote_blocking(remote_server: &str, request: &MineRequest) -> Result<Mi
         .write_all(request_head.as_bytes())
         .wrap_err("failed to write remote mining request headers")?;
     stream
-        .write_all(&body)
+        .write_all(body)
         .wrap_err("failed to write remote mining request body")?;
     stream
         .flush()
@@ -186,8 +277,10 @@ fn mine_remote_blocking(remote_server: &str, request: &MineRequest) -> Result<Mi
     stream
         .read_to_end(&mut response)
         .wrap_err("failed to read remote mining response")?;
-    let (status, body) = parse_http_response(&response)?;
+    parse_http_response(&response)
+}
 
+fn decode_mine_response(status: u16, body: Vec<u8>) -> Result<MineResponse> {
     if !(200..300).contains(&status) {
         let message = serde_json::from_slice::<ErrorResponse>(&body)
             .map(|response| response.error)
@@ -295,7 +388,26 @@ async fn health() -> Json<HealthResponse> {
     )
 )]
 async fn mine(State(state): State<ServerState>, Json(request): Json<MineRequest>) -> Response {
-    match mine_inner(state, request).await {
+    mine_response(mine_inner(state, request, false).await)
+}
+
+#[utoipa::path(
+    post,
+    path = "/mine/idle",
+    request_body = MineRequest,
+    responses(
+        (status = 200, description = "Mining completed", body = MineResponse),
+        (status = 400, description = "Invalid request", body = ErrorResponse),
+        (status = 409, description = "Worker already has a job", body = ErrorResponse),
+        (status = 500, description = "Mining failed", body = ErrorResponse)
+    )
+)]
+async fn mine_idle(State(state): State<ServerState>, Json(request): Json<MineRequest>) -> Response {
+    mine_response(mine_inner(state, request, true).await)
+}
+
+fn mine_response(result: std::result::Result<MineResponse, ServerError>) -> Response {
+    match result {
         Ok(response) => Json(response).into_response(),
         Err(error) => (
             error.status,
@@ -332,6 +444,7 @@ impl ServerError {
 async fn mine_inner(
     state: ServerState,
     request: MineRequest,
+    require_idle: bool,
 ) -> std::result::Result<MineResponse, ServerError> {
     let normalized = normalize_request(request).map_err(ServerError::bad_request)?;
     normalized
@@ -342,18 +455,26 @@ async fn mine_inner(
 
     let key = request_key.clone();
     let jobs_changed = state.jobs_changed.clone();
-    let cached = state
+    let (cached, accepted) = state
         .with_cache(move |cache| {
             if let Some(response) = get_cached_response(cache, &key)? {
-                return Ok(Some(response));
+                return Ok((Some(response), true));
             }
-            enqueue_job(cache, &key, &normalized)?;
+            if !enqueue_job(cache, &key, &normalized, require_idle)? {
+                return Ok((None, false));
+            }
             // The blocking task continues if the client disconnects during the write.
             jobs_changed.notify_one();
-            Ok(None)
+            Ok((None, true))
         })
         .await
         .map_err(ServerError::internal)?;
+    if !accepted {
+        return Err(ServerError {
+            status: StatusCode::CONFLICT,
+            message: "mining worker already has a job".to_owned(),
+        });
+    }
     if let Some(mut response) = cached {
         response.cache_hit = true;
         return Ok(response);
@@ -547,7 +668,12 @@ fn get_cached_response(cache: &Database, request_key: &str) -> Result<Option<Min
         .transpose()
 }
 
-fn enqueue_job(cache: &Database, request_key: &str, request: &NormalizedMineRequest) -> Result<()> {
+fn enqueue_job(
+    cache: &Database,
+    request_key: &str,
+    request: &NormalizedMineRequest,
+    require_idle: bool,
+) -> Result<bool> {
     let transaction = cache.begin_write()?;
     {
         let mut jobs = transaction.open_table(MINE_JOBS)?;
@@ -560,19 +686,28 @@ fn enqueue_job(cache: &Database, request_key: &str, request: &NormalizedMineRequ
                 job.status = JobStatus::Queued;
                 job
             }
-            Some(_) => return Ok(()),
+            Some(_) => return Ok(true),
             None => StoredJob {
                 request: request.clone(),
                 status: JobStatus::Queued,
                 created_at: unix_timestamp(),
             },
         };
+        if require_idle {
+            for entry in jobs.iter()? {
+                let (_, value) = entry?;
+                let existing: StoredJob = serde_json::from_slice(value.value())?;
+                if matches!(existing.status, JobStatus::Running | JobStatus::Queued) {
+                    return Ok(false);
+                }
+            }
+        }
         jobs.insert(request_key, serde_json::to_vec(&job)?.as_slice())?;
     }
     transaction
         .commit()
         .wrap_err("failed to enqueue mining job")?;
-    Ok(())
+    Ok(true)
 }
 
 fn claim_next_job(cache: &Database) -> Result<Option<(String, NormalizedMineRequest)>> {
@@ -715,6 +850,97 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_fleet_requests_admit_only_one_distinct_job() -> Result<()> {
+        let state = state();
+        let first = normalize_request(request())?;
+        let mut second = first.clone();
+        second.zeros += 1;
+        let left = serde_json::to_string(&first)?;
+        let right = serde_json::to_string(&second)?;
+        let (left_admitted, right_admitted) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| enqueue_job(&state.cache, &left, &first, true));
+            let two = scope.spawn(|| enqueue_job(&state.cache, &right, &second, true));
+            Ok::<_, eyre::Report>((one.join().unwrap()?, two.join().unwrap()?))
+        })?;
+        assert_ne!(left_admitted, right_admitted);
+        let (active_key, active, waiting_key, waiting) = if left_admitted {
+            (&left, &first, &right, &second)
+        } else {
+            (&right, &second, &left, &first)
+        };
+        assert_eq!(claim_next_job(&state.cache)?.unwrap().0, *active_key);
+        assert!(enqueue_job(&state.cache, active_key, active, true)?);
+        assert!(!enqueue_job(&state.cache, waiting_key, waiting, true)?);
+        mark_job_failed(&state.cache, active_key, "test".to_owned())?;
+        assert!(enqueue_job(&state.cache, waiting_key, waiting, true)?);
+        assert_eq!(claim_next_job(&state.cache)?.unwrap().0, *waiting_key);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fleet_mining_skips_busy_server_and_returns_real_mining_response() -> Result<()> {
+        let fast = state();
+        let slow = state();
+        let input = request();
+        let mut unrelated = normalize_request(input.clone())?;
+        unrelated.zeros += 1;
+        seed_job(&fast.cache, &unrelated, JobStatus::Running, 1)?;
+        let key = serde_json::to_string(&normalize_request(input.clone())?)?;
+        seed_job(
+            &slow.cache,
+            &normalize_request(input.clone())?,
+            JobStatus::Running,
+            1,
+        )?;
+        let response = mining_response(crate::miner::MiningRun {
+            outcome: Some(crate::miner::MiningOutcome {
+                salt: [0x44; 32],
+                address: alloy_primitives::Address::from([0x55; 20]),
+                score: 6,
+            }),
+            runtime: Duration::from_secs(20),
+        });
+        complete_job(&slow.cache, &key, &response)?;
+
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut workers = Vec::new();
+        let mut tasks = Vec::new();
+        for (state, attempts_per_sec) in [(slow, 100), (fast.clone(), 200)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            workers.push(FleetWorker {
+                server: format!("http://{}", listener.local_addr()?),
+                attempts_per_sec,
+            });
+            let attempts = attempts.clone();
+            let handler = move |state, request| async move {
+                attempts.lock().unwrap().push(attempts_per_sec);
+                mine_idle(state, request).await
+            };
+            let app = Router::new()
+                .route("/mine/idle", post(handler))
+                .with_state(state);
+            tasks.push(tokio::spawn(
+                async move { axum::serve(listener, app).await },
+            ));
+        }
+        let result = mine_on_fleet(MiningFleet { workers }, input).await?;
+        for task in tasks {
+            task.abort();
+        }
+        assert_eq!(*attempts.lock().unwrap(), [200, 100]);
+        assert!(result.cache_hit);
+        assert_eq!(result.salt, response.salt);
+        let transaction = fast.cache.begin_read()?;
+        assert!(
+            transaction
+                .open_table(MINE_JOBS)?
+                .get(key.as_str())?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn queue_orders_by_creation_time_then_request_key() -> Result<()> {
         let state = state();
         let mut input = normalize_request(request())?;
@@ -739,7 +965,7 @@ mod tests {
         let key = serde_json::to_string(&request)?;
         std::thread::scope(|scope| -> Result<()> {
             let workers: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| enqueue_job(&state.cache, &key, &request)))
+                .map(|_| scope.spawn(|| enqueue_job(&state.cache, &key, &request, false)))
                 .collect();
             for worker in workers {
                 worker.join().unwrap()?;
@@ -756,7 +982,7 @@ mod tests {
             assert_eq!(claimed, vec![key.clone()]);
             Ok(())
         })?;
-        enqueue_job(&state.cache, &key, &request)?;
+        enqueue_job(&state.cache, &key, &request, false)?;
         assert!(claim_next_job(&state.cache)?.is_none());
         Ok(())
     }
@@ -773,7 +999,7 @@ mod tests {
             Some("device failed")
         );
         assert!(claim_next_job(&state.cache)?.is_none());
-        enqueue_job(&state.cache, &key, &request)?;
+        enqueue_job(&state.cache, &key, &request, false)?;
         assert!(get_job_error(&state.cache, &key)?.is_none());
         assert_eq!(stored_job(&state.cache, &key)?.created_at, 10);
         assert_eq!(claim_next_job(&state.cache)?.unwrap().0, key);
@@ -787,7 +1013,7 @@ mod tests {
         let input = request();
         let key = serde_json::to_string(&normalize_request(input.clone())?)?;
         let enqueued = state.jobs_changed.notified();
-        let client = tokio::spawn(mine_inner(state.clone(), input.clone()));
+        let client = tokio::spawn(mine_inner(state.clone(), input.clone(), false));
         enqueued.await;
         client.abort();
         assert!(client.await.unwrap_err().is_cancelled());
@@ -801,7 +1027,7 @@ mod tests {
             runtime: std::time::Duration::from_millis(20_123),
         });
         complete_job(&state.cache, &key, &response)?;
-        let cached = mine_inner(state.clone(), input)
+        let cached = mine_inner(state.clone(), input, true)
             .await
             .map_err(|error| eyre!(error.message))?;
         assert!(cached.cache_hit);
@@ -823,7 +1049,7 @@ mod tests {
         let enqueued = state.jobs_changed.notified();
         let write_lock = state.cache.begin_write()?;
         {
-            let mut client = Box::pin(mine_inner(state.clone(), request()));
+            let mut client = Box::pin(mine_inner(state.clone(), request(), false));
             // Start the blocking database task, then disconnect before it can commit.
             std::future::poll_fn(|context| {
                 assert!(client.as_mut().poll(context).is_pending());
@@ -844,12 +1070,12 @@ mod tests {
         let key = serde_json::to_string(&request)?;
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             let cache = open_cache(std::path::Path::new(&path))?;
-            enqueue_job(&cache, &key, &request)?;
+            enqueue_job(&cache, &key, &request, false)?;
             assert_eq!(claim_next_job(&cache)?.unwrap().0, key);
             let mut other = request.clone();
             other.zeros = 7;
             let complete = serde_json::to_string(&other)?;
-            enqueue_job(&cache, &complete, &other)?;
+            enqueue_job(&cache, &complete, &other, false)?;
             assert_eq!(claim_next_job(&cache)?.unwrap().0, complete);
             complete_job(
                 &cache,
@@ -861,11 +1087,11 @@ mod tests {
             )?;
             other.zeros = 8;
             let failed = serde_json::to_string(&other)?;
-            enqueue_job(&cache, &failed, &other)?;
+            enqueue_job(&cache, &failed, &other, false)?;
             assert_eq!(claim_next_job(&cache)?.unwrap().0, failed);
             mark_job_failed(&cache, &failed, "device failed".to_owned())?;
             other.zeros = 9;
-            enqueue_job(&cache, &serde_json::to_string(&other)?, &other)?;
+            enqueue_job(&cache, &serde_json::to_string(&other)?, &other, false)?;
             // Exit without running Database::drop: commits must already be durable.
             std::process::exit(0);
         }
@@ -894,7 +1120,7 @@ mod tests {
                 get_cached_response(&cache, &complete)?.unwrap().runtime_ms,
                 20_123
             );
-            enqueue_job(&cache, &complete, &other)?;
+            enqueue_job(&cache, &complete, &other, false)?;
             other.zeros = 8;
             assert_eq!(
                 get_job_error(&cache, &serde_json::to_string(&other)?)?.as_deref(),
@@ -936,7 +1162,7 @@ mod tests {
         input.max_runtime_secs = Some(1);
         let request = normalize_request(input)?;
         let key = serde_json::to_string(&request)?;
-        enqueue_job(&state.cache, &key, &request)?;
+        enqueue_job(&state.cache, &key, &request, false)?;
         assert!(run_next_job(&state).await?);
         let response = get_cached_response(&state.cache, &key)?.unwrap();
         assert!(response.found);
@@ -965,7 +1191,7 @@ mod tests {
         let request = normalize_request(serde_json::from_value(wire)?)?;
         let state = state();
         let key = serde_json::to_string(&request)?;
-        enqueue_job(&state.cache, &key, &request)?;
+        enqueue_job(&state.cache, &key, &request, false)?;
         claim_next_job(&state.cache)?.unwrap();
         init_cache(&state.cache)?;
         let (claimed_key, claimed) = claim_next_job(&state.cache)?.unwrap();
@@ -991,7 +1217,7 @@ mod tests {
             outcome: None,
             runtime: std::time::Duration::from_millis(20_123),
         });
-        enqueue_job(&state.cache, &key, &request)?;
+        enqueue_job(&state.cache, &key, &request, false)?;
         claim_next_job(&state.cache)?.unwrap();
         complete_job(&state.cache, &key, &response)?;
         assert_eq!(

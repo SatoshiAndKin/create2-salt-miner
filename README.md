@@ -50,6 +50,34 @@ cargo run --release -- serve --host 0.0.0.0 --port 3000
 cargo run --release -- mine --remote-server http://127.0.0.1:3000
 ```
 
+To send mining jobs to the fastest available server, save the results of your
+one-time benchmarks in a private fleet TOML file. Use one entry per Salty
+server. The URLs and scores below are examples.
+
+```toml
+[[workers]]
+server = "http://fast-worker:3000"
+attempts_per_sec = 720000000
+
+[[workers]]
+server = "http://other-worker:3000"
+attempts_per_sec = 690000000
+```
+
+```sh
+salty run --fleet fleet.toml --caller "$caller" --codehash "$codehash" --zeros 6
+```
+
+`run` is an alias for `mine` and accepts the same mining flags. The client
+reads the saved scores and tries servers from fastest to slowest. Use Salty
+servers that support `POST /mine/idle` on your private network. Each server
+admits a new fleet job only if it has no queued or running job. It can still
+return a cached result or share an identical job already on that server.
+An unreachable, busy, or older server is skipped. If every server rejects
+the job, the command exits with an error. If the connection fails after the
+request may have been accepted, it reports the failure so it does not start
+the same job on another host. Ordinary requests to `/mine` still queue.
+
 The `list` command displays the available accelerator devices and the selected device.
 
 ```bash

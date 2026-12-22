@@ -72,6 +72,11 @@ struct MineArgs {
     #[arg(long)]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     remote_server: Option<String>,
+
+    /// Mine on the fastest server with capacity, using saved scores from this TOML file
+    #[arg(long, conflicts_with = "remote_server")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug, Serialize, Deserialize)]
@@ -130,6 +135,7 @@ struct ServeArgs {
 #[derive(Subcommand, Debug, Serialize, Deserialize)]
 enum Commands {
     /// Start Create2 Salt Miner
+    #[command(alias = "run")]
     Mine(MineArgs),
     /// Benchmark accelerator mining throughput
     Bench(BenchArgs),
@@ -191,20 +197,30 @@ async fn main() -> Result<std::process::ExitCode> {
             let worksize = unwrapped.worksize.unwrap_or(0x4400000_u32);
             let zeros = unwrapped.zeros.unwrap_or(6_usize);
 
-            if let Some(remote_server) = unwrapped.remote_server {
-                let response = server::mine_remote(
-                    &remote_server,
-                    server::MineRequest {
-                        factory: Some(factory),
-                        caller,
-                        codehash,
-                        worksize: Some(worksize),
-                        zeros: Some(zeros),
-                        min_runtime_secs: unwrapped.min_runtime_secs,
-                        max_runtime_secs: unwrapped.max_runtime_secs,
-                    },
-                )
-                .await?;
+            if unwrapped.fleet.is_some() || unwrapped.remote_server.is_some() {
+                let request = server::MineRequest {
+                    factory: Some(factory),
+                    caller,
+                    codehash,
+                    worksize: Some(worksize),
+                    zeros: Some(zeros),
+                    min_runtime_secs: unwrapped.min_runtime_secs,
+                    max_runtime_secs: unwrapped.max_runtime_secs,
+                };
+                let response = if let Some(path) = unwrapped.fleet {
+                    let fleet: server::MiningFleet = Figment::new()
+                        .merge(Toml::file(&path))
+                        .extract()
+                        .wrap_err_with(|| {
+                            format!("failed to load mining fleet {}", path.display())
+                        })?;
+                    server::mine_on_fleet(fleet, request).await?
+                } else {
+                    let remote_server = unwrapped
+                        .remote_server
+                        .ok_or_eyre("missing mining server")?;
+                    server::mine_remote(&remote_server, request).await?
+                };
                 return print_remote_mine_response(response, unwrapped.abi, zeros);
             }
 
