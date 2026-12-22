@@ -243,6 +243,18 @@ async fn main() -> Result<std::process::ExitCode> {
             let attempts_per_sec =
                 miner::benchmark_miner(app_config, unwrapped.warmup_batches, unwrapped.batches)?;
             println!("METRIC attempts_per_sec={attempts_per_sec}");
+            if attempts_per_sec == 0 {
+                println!("Cannot estimate match times at zero attempts per second.");
+            } else {
+                println!("Expected time to find at least this many zero bytes anywhere:");
+                println!("{:>10}  {:>16}", "Zero bytes", "Expected seconds");
+                for score in 1..=10 {
+                    let attempts = display::expected_attempts_for_score(score)
+                        .expect("benchmark targets fit in a 20-byte address");
+                    let seconds = attempts / attempts_per_sec as f64;
+                    println!("{score:>10}  {seconds:>16.3e}");
+                }
+            }
         }
         Commands::Serve(args) => {
             let unwrapped: ServeArgs = Figment::new()
