@@ -110,13 +110,71 @@ SQLite databases from earlier versions are not supported or imported. Start with
 a new redb file. Existing SQLite files remain untouched when using the new
 default path.
 
-## Performance Benchmarks
+## Performance benchmarks
 
 Run `salty bench` for warmed, completed hashes per second. The default
 `--zeros 21` hashes without matches. Use `--zeros 1` to include frequent
 solution writes, or `--zeros 0` to exercise the initial fallback workload.
 Compare the same inputs, worksize, warmup count, batch count, and target.
 The benchmark includes solution-buffer readback. Measure startup separately.
+
+### Measured results
+
+These results use Salty 1.0.0 at commit
+[`675258e`](https://github.com/SatoshiAndKin/create2-salt-miner/commit/675258e74955dd343e53daee0e1a388a785bbeae)
+on 2026-12-22. Each row reports the median and range of three sequential runs.
+MH/s means million completed hash attempts per second.
+
+| Device | Backend | Median MH/s | Range MH/s |
+| ------ | ------- | ----------: | ---------: |
+| NVIDIA Tesla T4 | GPU, OpenCL | 721.10 | 719.09–721.70 |
+| Apple M4 Max | GPU, Metal | 689.94 | 689.83–690.12 |
+| Intel HD Graphics P530 | GPU, OpenCL | 7.95 | 7.85–7.95 |
+| AMD EPYC 7643, 48 cores / 96 threads | CPU, PoCL | 12.17 | 12.05–12.31 |
+| Intel Xeon E3-1275 v5, 4 cores / 8 threads | CPU, PoCL | 5.12 | 5.09–5.13 |
+
+Each run uses 3 warmup batches, 20 timed batches, and `--zeros 21`.
+The batch size is 71,303,168 attempts, except for the P530, which uses
+1,048,576. The default batch size stalled on the P530 with an Intel GPU fence
+timeout. The smaller batches completed successfully. Each measured device also
+passed a separate kernel correctness test against CPU reference results.
+
+Startup, kernel compilation, and warmup are outside the measurement. Use these
+explicit inputs to avoid changes from `salty.toml`:
+
+```bash
+salty bench \
+  --factory 0x0000000000FFe8B47B3e2130213B802212439497 \
+  --caller 0x0000000000000000000000000000000000000000 \
+  --codehash 0x64e604787cbf194841e7b68d7cd28786f6c9a0a3ab9f8b0a0e87cb4387ab0107 \
+  --worksize 71303168 --zeros 21 --warmup-batches 3 --batches 20
+```
+
+For the P530 result, replace `--worksize 71303168` with `--worksize 1048576`.
+The different batch size can change dispatch and readback overhead, so keep
+that difference when comparing results.
+
+On Linux, run `salty list` and select the platform with
+`OCL_DEFAULT_PLATFORM_IDX=<index> salty bench ...`. The miner uses the first
+device on that platform. Check the list with the same user and permissions
+that will run the benchmark; GPU access can change platform enumeration.
+
+The builds use Rust 1.98.0 and the release profile without PGO. Linux uses
+`RUSTFLAGS="-C target-cpu=x86-64"`; macOS 27.2.1 uses the repository's native CPU
+flags. The Mac used AC power.
+
+The T4 uses NVIDIA driver 595.112.07.
+The P530 uses `intel-opencl-icd-legacy` 24.35.30872.45 with render-device access.
+The CPU runtime is PoCL 6.0 with LLVM 18.1.8 on Ubuntu 26.04.1.
+
+The servers continued their normal work during measurement. The CPU rates
+include contention from running services. The EPYC host had substantial CPU
+load and ran with CPU boost disabled.
+
+### Earlier reported results
+
+The following figures predate this measurement. Their benchmark settings were
+not recorded here, and they have not been remeasured with the command above.
 
 | Platform          | Platform Type  | Speed |
 | ----------------- | -------------- | ----- |
