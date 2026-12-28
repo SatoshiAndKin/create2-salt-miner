@@ -29,6 +29,7 @@ use crate::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
+    pub worksize: Option<u32>,
     pub host: String,
     pub port: u16,
     pub cache_path: PathBuf,
@@ -36,6 +37,7 @@ pub struct ServerConfig {
 
 #[derive(Debug, Clone)]
 struct ServerState {
+    worksize: Option<u32>,
     cache: Arc<Database>,
     jobs_changed: Arc<Notify>,
 }
@@ -83,7 +85,6 @@ pub struct MineRequest {
     pub caller: String,
     #[schema(example = "0x64e604787cbf194841e7b68d7cd28786f6c9a0a3ab9f8b0a0e87cb4387ab0107")]
     pub codehash: String,
-    pub worksize: Option<u32>,
     pub zeros: Option<usize>,
     pub min_runtime_secs: Option<u64>,
     /// Mining seconds before returning the best candidate, even below target.
@@ -96,7 +97,6 @@ struct NormalizedMineRequest {
     factory: String,
     caller: String,
     codehash: String,
-    worksize: u32,
     zeros: usize,
     min_runtime_secs: Option<u64>,
     max_runtime_secs: Option<u64>,
@@ -110,6 +110,8 @@ pub struct MineResponse {
     pub address: Option<String>,
     pub score: Option<usize>,
     pub runtime_ms: u128,
+    /// Attempts in the last completed batch. Older cached results may omit it.
+    pub worksize: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -126,10 +128,15 @@ struct ErrorResponse {
 struct ApiDoc;
 
 pub async fn start_server(config: ServerConfig) -> Result<()> {
+    eyre::ensure!(
+        config.worksize != Some(0),
+        "worksize must be greater than zero"
+    );
     let cache = tokio::task::spawn_blocking(move || open_cache(&config.cache_path))
         .await
         .wrap_err("database startup task failed to join")??;
     let state = ServerState {
+        worksize: config.worksize,
         cache: Arc::new(cache),
         jobs_changed: Arc::new(Notify::new()),
     };
@@ -335,7 +342,7 @@ async fn mine_inner(
 ) -> std::result::Result<MineResponse, ServerError> {
     let normalized = normalize_request(request).map_err(ServerError::bad_request)?;
     normalized
-        .to_app_config()
+        .to_app_config(state.worksize)
         .map_err(ServerError::bad_request)?;
     let request_key = serde_json::to_string(&normalized)
         .map_err(|error| ServerError::internal(eyre!("failed to serialize request: {error}")))?;
@@ -399,7 +406,7 @@ async fn run_claimed_job(
     request_key: &str,
     normalized: &NormalizedMineRequest,
 ) -> Result<()> {
-    let config = normalized.to_app_config()?;
+    let config = normalized.to_app_config(state.worksize)?;
     let stop = normalized.stop_mode();
     let outcome = tokio::task::spawn_blocking(move || mine_once(config, stop))
         .await
@@ -454,6 +461,7 @@ fn mining_response(run: crate::miner::MiningRun) -> MineResponse {
             address: Some(outcome.address.to_string()),
             score: Some(outcome.score),
             runtime_ms: run.runtime.as_millis(),
+            worksize: Some(run.worksize),
         },
         None => MineResponse {
             cache_hit: false,
@@ -462,17 +470,18 @@ fn mining_response(run: crate::miner::MiningRun) -> MineResponse {
             address: None,
             score: None,
             runtime_ms: run.runtime.as_millis(),
+            worksize: Some(run.worksize),
         },
     }
 }
 
 impl NormalizedMineRequest {
-    fn to_app_config(&self) -> Result<AppConfig> {
+    fn to_app_config(&self, worksize: Option<u32>) -> Result<AppConfig> {
         Ok(AppConfig {
             factory: decode_fixed(&self.factory, "factory")?,
             caller: decode_fixed(&self.caller, "caller")?,
             codehash: decode_fixed(&self.codehash, "codehash")?,
-            worksize: self.worksize,
+            worksize,
             zeros: self.zeros,
             one: true,
             abi: false,
@@ -498,7 +507,6 @@ fn normalize_request(request: MineRequest) -> Result<NormalizedMineRequest> {
             .unwrap_or_else(|| DEFAULT_FACTORY.to_owned()),
         caller: request.caller,
         codehash: request.codehash,
-        worksize: request.worksize.unwrap_or(0x4400000_u32),
         zeros: request.zeros.unwrap_or(6_usize),
         min_runtime_secs,
         max_runtime_secs: request.max_runtime_secs,
@@ -670,7 +678,6 @@ mod tests {
             factory: None,
             caller: format!("0x{}", "22".repeat(20)),
             codehash: format!("0x{}", "33".repeat(32)),
-            worksize: Some(256),
             zeros: Some(6),
             min_runtime_secs: Some(30),
             max_runtime_secs: Some(20),
@@ -683,6 +690,7 @@ mod tests {
             .unwrap();
         init_cache(&cache).unwrap();
         ServerState {
+            worksize: None,
             cache: Arc::new(cache),
             jobs_changed: Arc::new(Notify::new()),
         }
@@ -712,6 +720,21 @@ mod tests {
             .insert(key.as_str(), serde_json::to_vec(&job)?.as_slice())?;
         transaction.commit()?;
         Ok(key)
+    }
+
+    #[test]
+    fn only_the_host_controls_worksize() -> Result<()> {
+        let mut wire = serde_json::to_value(request())?;
+        wire["worksize"] = serde_json::json!(71_303_168);
+        let legacy = normalize_request(serde_json::from_value(wire)?)?;
+        let current = normalize_request(request())?;
+        assert_eq!(
+            serde_json::to_string(&legacy)?,
+            serde_json::to_string(&current)?
+        );
+        assert_eq!(legacy.to_app_config(None)?.worksize, None);
+        assert_eq!(legacy.to_app_config(Some(256))?.worksize, Some(256));
+        Ok(())
     }
 
     #[test]
@@ -793,6 +816,7 @@ mod tests {
         assert!(client.await.unwrap_err().is_cancelled());
         assert_eq!(claim_next_job(&state.cache)?.unwrap().0, key);
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: Some(crate::miner::MiningOutcome {
                 salt: [0x44; 32],
                 address: alloy_primitives::Address::from([0x55; 20]),
@@ -855,6 +879,7 @@ mod tests {
                 &cache,
                 &complete,
                 &mining_response(crate::miner::MiningRun {
+                    worksize: 1_048_576,
                     outcome: None,
                     runtime: std::time::Duration::from_millis(20_123),
                 }),
@@ -916,6 +941,7 @@ mod tests {
         let state = state();
         let key = serde_json::to_string(&normalize_request(request())?)?;
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: None,
             runtime: std::time::Duration::ZERO,
         });
@@ -930,7 +956,6 @@ mod tests {
     async fn native_queued_maximum_returns_fallback_and_measured_time() -> Result<()> {
         let state = state();
         let mut input = request();
-        input.worksize = Some(1_048_576);
         input.zeros = Some(21);
         input.min_runtime_secs = None;
         input.max_runtime_secs = Some(1);
@@ -942,6 +967,9 @@ mod tests {
         assert!(response.found);
         assert!(response.score.unwrap() < 21);
         assert!(response.runtime_ms >= 1_000);
+        let worksize = response.worksize.unwrap();
+        assert!(worksize.is_power_of_two());
+        assert!((1_048_576..=16_777_216).contains(&worksize));
         let salt = decode_fixed::<32>(response.salt.as_deref().unwrap(), "salt")?;
         let address = alloy_primitives::Address::from_slice(&decode_fixed::<20>(
             &request.factory,
@@ -972,7 +1000,7 @@ mod tests {
         assert_eq!(claimed_key, key);
         assert_eq!(claimed.min_runtime_secs, Some(30));
         assert_eq!(claimed.max_runtime_secs, Some(20));
-        let config = claimed.to_app_config()?;
+        let config = claimed.to_app_config(state.worksize)?;
         assert_eq!(config.min_runtime_secs, Some(30));
         assert_eq!(config.max_runtime_secs, Some(20));
         assert_eq!(
@@ -988,6 +1016,7 @@ mod tests {
         let request = normalize_request(request())?;
         let key = serde_json::to_string(&request)?;
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: None,
             runtime: std::time::Duration::from_millis(20_123),
         });
@@ -1038,6 +1067,7 @@ mod tests {
     #[test]
     fn response_preserves_fallback_and_measured_runtime() {
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: Some(crate::miner::MiningOutcome {
                 salt: [0x44; 32],
                 address: alloy_primitives::Address::from([0x55; 20]),
@@ -1051,7 +1081,9 @@ mod tests {
         assert_eq!(response.salt, Some(format!("0x{}", "44".repeat(32))));
         assert_eq!(response.address, Some(format!("0x{}", "55".repeat(20))));
         assert_eq!(response.runtime_ms, 20_123);
+        assert_eq!(response.worksize, Some(1_048_576));
         let empty = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: None,
             runtime: std::time::Duration::from_millis(20_456),
         });

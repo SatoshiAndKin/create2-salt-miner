@@ -38,7 +38,7 @@ struct MineArgs {
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     codehash: Option<String>,
 
-    /// Work Size
+    /// Local batch size (remote servers choose their own)
     #[arg(short, long)]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     worksize: Option<u32>,
@@ -115,6 +115,11 @@ struct BenchArgs {
 
 #[derive(Parser, Debug, Serialize, Deserialize)]
 struct ServeArgs {
+    /// Batch size for this host (automatic when omitted)
+    #[arg(long)]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    worksize: Option<u32>,
+
     /// Host to bind the HTTP server to
     #[arg(long)]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -155,7 +160,7 @@ pub struct AppConfig {
     pub factory: [u8; 20],
     pub caller: [u8; 20],
     pub codehash: [u8; 32],
-    pub worksize: u32,
+    pub worksize: Option<u32>,
     pub zeros: usize,
     pub one: bool,
     pub abi: bool,
@@ -192,7 +197,6 @@ async fn main() -> Result<std::process::ExitCode> {
             let codehash = unwrapped
                 .codehash
                 .ok_or_eyre("missing required initcode hash")?;
-            let worksize = unwrapped.worksize.unwrap_or(0x4400000_u32);
             let zeros = unwrapped.zeros.unwrap_or(6_usize);
 
             if let Some(remote_server) = unwrapped.remote_server {
@@ -202,7 +206,6 @@ async fn main() -> Result<std::process::ExitCode> {
                         factory: Some(factory),
                         caller,
                         codehash,
-                        worksize: Some(worksize),
                         zeros: Some(zeros),
                         min_runtime_secs: unwrapped.min_runtime_secs,
                         max_runtime_secs: unwrapped.max_runtime_secs,
@@ -216,7 +219,7 @@ async fn main() -> Result<std::process::ExitCode> {
                 factory: decode_fixed(&factory, "factory")?,
                 caller: decode_fixed(&caller, "caller")?,
                 codehash: decode_fixed(&codehash, "codehash")?,
-                worksize,
+                worksize: unwrapped.worksize,
                 zeros,
                 one: unwrapped.one,
                 abi: unwrapped.abi,
@@ -271,6 +274,7 @@ async fn main() -> Result<std::process::ExitCode> {
                 .extract()
                 .wrap_err("failed to load configuration")?;
             server::start_server(server::ServerConfig {
+                worksize: unwrapped.worksize,
                 host: unwrapped.host.unwrap_or_else(|| "0.0.0.0".to_owned()),
                 port: unwrapped.port.unwrap_or(3000),
                 cache_path: unwrapped
@@ -298,7 +302,7 @@ fn build_bench_app_config(args: &BenchArgs) -> Result<AppConfig> {
             args.codehash.as_deref().unwrap_or(DEFAULT_BENCH_CODEHASH),
             "codehash",
         )?,
-        worksize: args.worksize.unwrap_or(0x4400000_u32),
+        worksize: Some(args.worksize.unwrap_or(0x4400000_u32)),
         zeros: args.zeros as usize,
         one: false,
         abi: true,
@@ -358,6 +362,7 @@ mod tests {
     fn remote_fallback_and_empty_results_exit_with_two() -> Result<()> {
         for abi in [false, true] {
             let response = server::MineResponse {
+                worksize: None,
                 cache_hit: false,
                 found: true,
                 salt: Some(format!("0x{}", "44".repeat(32))),
@@ -374,6 +379,7 @@ mod tests {
                 std::process::ExitCode::SUCCESS
             );
             let empty = server::MineResponse {
+                worksize: None,
                 cache_hit: false,
                 found: false,
                 salt: None,
@@ -425,7 +431,7 @@ mod tests {
             config.codehash,
             decode_fixed(DEFAULT_BENCH_CODEHASH, "codehash")?
         );
-        assert_eq!(config.worksize, 0x4400000_u32);
+        assert_eq!(config.worksize, Some(0x4400000_u32));
         assert_eq!(config.zeros, 21);
         assert!(!config.one);
         assert!(config.abi);
@@ -453,7 +459,7 @@ mod tests {
         assert_eq!(config.factory, [0x11_u8; 20]);
         assert_eq!(config.caller, [0x22_u8; 20]);
         assert_eq!(config.codehash, [0x33_u8; 32]);
-        assert_eq!(config.worksize, 128);
+        assert_eq!(config.worksize, Some(128));
         assert_eq!(config.zeros, 0);
 
         Ok(())

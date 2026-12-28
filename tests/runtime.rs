@@ -86,6 +86,7 @@ fn remote_request_keeps_limits_and_returns_fallback_with_exit_two() {
                 }
             }
         };
+        assert!(body.get("worksize").is_none());
         assert_eq!(body["min_runtime_secs"], 30);
         assert_eq!(body["max_runtime_secs"], 20);
         let response = serde_json::json!({"cache_hit": false, "found": true,
@@ -97,6 +98,8 @@ fn remote_request_keeps_limits_and_returns_fallback_with_exit_two() {
     let output = Command::new(env!("CARGO_BIN_EXE_salty"))
         .args([
             "mine",
+            "--worksize",
+            "71303168",
             "--remote-server",
             &endpoint,
             "--caller",

@@ -79,11 +79,22 @@ The following parameters are available when using the `mine` command.
 | `factory`  | Factory address that will be used to deploy the contract via CREATE2 | `0x0000000000FFe8B47B3e2130213B802212439497` |
 | `caller`   | Caller for the deployment                                            | (required parameter)                         |
 | `codehash` | Keccak-256 hash of the contract initialization code                  | (required parameter)                         |
-| `worksize` | Work size per batch                                                  | `0x4400000`                                  |
+| `worksize` | Attempts per batch on the mining host | Automatic for mining, `0x4400000` for benchmarks |
 | `zeros`    | Minimum zero bytes to look for in the created contract (no stop)     | `1`                                          |
 | `remote_server` | Remote Salty HTTP server base URL used by `mine` instead of local OpenCL mining | unset                              |
 | `min_runtime_secs` | Mine for at least this many seconds, then return the best qualifying result found | (disabled) |
 | `max_runtime_secs` | Return the best candidate at the maximum, including a below-target candidate | (disabled) |
+
+For remote mining, the server chooses the batch size. Set `worksize` in the
+server's `salty.toml` or use `salty serve --worksize N` for a fixed size.
+The server ignores the old request field. Local mining uses `mine --worksize`
+or the local configuration.
+
+For automatic sizing, omit `worksize` on the mining host. Each job starts at
+1,048,576 attempts per batch. The miner measures the second group of eight
+batches and chooses a power of two between 1,048,576 and 16,777,216 for the
+rest of the job. It targets 100 ms between result checks. These batches
+search for salts and count toward the runtime limit.
 
 Both runtime limits work with local and remote mining. Without a minimum, a
 qualifying result can return immediately. A maximum takes precedence over a
@@ -94,7 +105,9 @@ the first batch boundary.
 At the maximum, the CLI prints the best candidate and exits with code `2` if its
 score is below the target. If no candidate exists, it also exits with code `2`.
 ABI output keeps the `abi.encode(bytes32,address,uint256)` format. The HTTP
-response keeps `found`, `salt`, `address`, `score`, `runtime_ms`, and `cache_hit`.
+response includes `found`, `salt`, `address`, `score`, `runtime_ms`, `cache_hit`,
+and `worksize`. The response reports the size of the last completed batch.
+For a cached result this is the original job's size. Older results may omit it.
 `found` means a candidate exists; compare `score` with `zeros` to check the target.
 `runtime_ms` reports measured mining time, also when no candidate exists. Cache
 keys include both limits. See `/api-docs/openapi.json` for the API schema.
