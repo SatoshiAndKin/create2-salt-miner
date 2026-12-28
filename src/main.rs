@@ -342,6 +342,7 @@ mod tests {
     fn remote_fallback_and_empty_results_exit_with_two() -> Result<()> {
         for abi in [false, true] {
             let response = server::MineResponse {
+                worksize: None,
                 cache_hit: false,
                 found: true,
                 salt: Some(format!("0x{}", "44".repeat(32))),
@@ -358,6 +359,7 @@ mod tests {
                 std::process::ExitCode::SUCCESS
             );
             let empty = server::MineResponse {
+                worksize: None,
                 cache_hit: false,
                 found: false,
                 salt: None,

@@ -268,6 +268,7 @@ pub(super) fn mine_once(config: AppConfig, stop: MiningStop) -> Result<MiningRun
         let salt_tail = u32::from_le_bytes(salt.0);
         let mut nonce_hi: u32 = rng.random();
         loop {
+            let dispatched_worksize = engine.worksize.current;
             let solution = engine.run_batches(
                 salt_tail,
                 nonce_hi,
@@ -296,6 +297,7 @@ pub(super) fn mine_once(config: AppConfig, stop: MiningStop) -> Result<MiningRun
                 config.zeros,
             ) {
                 return Ok(MiningRun {
+                    worksize: dispatched_worksize,
                     outcome: best_outcome,
                     runtime: start.elapsed(),
                 });

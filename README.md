@@ -105,7 +105,9 @@ the first batch boundary.
 At the maximum, the CLI prints the best candidate and exits with code `2` if its
 score is below the target. If no candidate exists, it also exits with code `2`.
 ABI output keeps the `abi.encode(bytes32,address,uint256)` format. The HTTP
-response keeps `found`, `salt`, `address`, `score`, `runtime_ms`, and `cache_hit`.
+response includes `found`, `salt`, `address`, `score`, `runtime_ms`, `cache_hit`,
+and `worksize`. The response reports the size of the last completed batch.
+For a cached result this is the original job's size. Older results may omit it.
 `found` means a candidate exists; compare `score` with `zeros` to check the target.
 `runtime_ms` reports measured mining time, also when no candidate exists. Cache
 keys include both limits. See `/api-docs/openapi.json` for the API schema.

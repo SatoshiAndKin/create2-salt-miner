@@ -110,6 +110,8 @@ pub struct MineResponse {
     pub address: Option<String>,
     pub score: Option<usize>,
     pub runtime_ms: u128,
+    /// Attempts in the last completed batch. Older cached results may omit it.
+    pub worksize: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -459,6 +461,7 @@ fn mining_response(run: crate::miner::MiningRun) -> MineResponse {
             address: Some(outcome.address.to_string()),
             score: Some(outcome.score),
             runtime_ms: run.runtime.as_millis(),
+            worksize: Some(run.worksize),
         },
         None => MineResponse {
             cache_hit: false,
@@ -467,6 +470,7 @@ fn mining_response(run: crate::miner::MiningRun) -> MineResponse {
             address: None,
             score: None,
             runtime_ms: run.runtime.as_millis(),
+            worksize: Some(run.worksize),
         },
     }
 }
@@ -812,6 +816,7 @@ mod tests {
         assert!(client.await.unwrap_err().is_cancelled());
         assert_eq!(claim_next_job(&state.cache)?.unwrap().0, key);
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: Some(crate::miner::MiningOutcome {
                 salt: [0x44; 32],
                 address: alloy_primitives::Address::from([0x55; 20]),
@@ -874,6 +879,7 @@ mod tests {
                 &cache,
                 &complete,
                 &mining_response(crate::miner::MiningRun {
+                    worksize: 1_048_576,
                     outcome: None,
                     runtime: std::time::Duration::from_millis(20_123),
                 }),
@@ -935,6 +941,7 @@ mod tests {
         let state = state();
         let key = serde_json::to_string(&normalize_request(request())?)?;
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: None,
             runtime: std::time::Duration::ZERO,
         });
@@ -960,6 +967,9 @@ mod tests {
         assert!(response.found);
         assert!(response.score.unwrap() < 21);
         assert!(response.runtime_ms >= 1_000);
+        let worksize = response.worksize.unwrap();
+        assert!(worksize.is_power_of_two());
+        assert!((1_048_576..=16_777_216).contains(&worksize));
         let salt = decode_fixed::<32>(response.salt.as_deref().unwrap(), "salt")?;
         let address = alloy_primitives::Address::from_slice(&decode_fixed::<20>(
             &request.factory,
@@ -1006,6 +1016,7 @@ mod tests {
         let request = normalize_request(request())?;
         let key = serde_json::to_string(&request)?;
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: None,
             runtime: std::time::Duration::from_millis(20_123),
         });
@@ -1056,6 +1067,7 @@ mod tests {
     #[test]
     fn response_preserves_fallback_and_measured_runtime() {
         let response = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: Some(crate::miner::MiningOutcome {
                 salt: [0x44; 32],
                 address: alloy_primitives::Address::from([0x55; 20]),
@@ -1069,7 +1081,9 @@ mod tests {
         assert_eq!(response.salt, Some(format!("0x{}", "44".repeat(32))));
         assert_eq!(response.address, Some(format!("0x{}", "55".repeat(20))));
         assert_eq!(response.runtime_ms, 20_123);
+        assert_eq!(response.worksize, Some(1_048_576));
         let empty = mining_response(crate::miner::MiningRun {
+            worksize: 1_048_576,
             outcome: None,
             runtime: std::time::Duration::from_millis(20_456),
         });

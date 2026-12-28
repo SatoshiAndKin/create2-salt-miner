@@ -74,6 +74,7 @@ pub struct MiningOutcome {
 
 #[derive(Debug)]
 pub struct MiningRun {
+    pub worksize: u32,
     pub outcome: Option<MiningOutcome>,
     pub runtime: Duration,
 }
@@ -527,6 +528,7 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
         .wrap_err("failed to build OpenCL kernel")?;
 
     let start = Instant::now();
+    let mut dispatched_worksize;
     loop {
         salt = FixedBytes::<4>::random();
         kernel
@@ -546,6 +548,7 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
 
         let mut pending_batches = 0_u32;
         loop {
+            dispatched_worksize = worksize.current;
             unsafe {
                 kernel.enq().wrap_err("failed to enqueue OpenCL kernel")?;
             };
@@ -582,6 +585,7 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
                     }
                 }
                 return Ok(MiningRun {
+                    worksize: dispatched_worksize,
                     outcome: best_outcome,
                     runtime: start.elapsed(),
                 });
@@ -619,6 +623,7 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
                 config.zeros,
             ) {
                 return Ok(MiningRun {
+                    worksize: dispatched_worksize,
                     outcome: best_outcome,
                     runtime: start.elapsed(),
                 });
