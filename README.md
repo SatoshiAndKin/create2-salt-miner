@@ -117,6 +117,8 @@ Run `salty bench` for warmed, completed hashes per second. The default
 solution writes, or `--zeros 0` to exercise the initial fallback workload.
 Compare the same inputs, worksize, warmup count, batch count, and target.
 The benchmark includes solution-buffer readback. Measure startup separately.
+Use `salty bench --quiet` (or `-q`) for a single integer in attempts per second.
+The regular output keeps the `METRIC attempts_per_sec=<number>` line.
 It also prints the expected seconds to find an address with at least 1 to 10
 zero bytes anywhere. The estimates divide the average attempts per match by
 the measured attempts per second. Actual search times vary.

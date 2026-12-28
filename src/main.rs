@@ -107,6 +107,10 @@ struct BenchArgs {
     /// Untimed warmup kernel batches
     #[arg(long, default_value_t = 3)]
     warmup_batches: u64,
+
+    /// Print only the integer number of attempts per second
+    #[arg(short, long)]
+    quiet: bool,
 }
 
 #[derive(Parser, Debug, Serialize, Deserialize)]
@@ -242,6 +246,10 @@ async fn main() -> Result<std::process::ExitCode> {
 
             let attempts_per_sec =
                 miner::benchmark_miner(app_config, unwrapped.warmup_batches, unwrapped.batches)?;
+            if unwrapped.quiet {
+                println!("{attempts_per_sec}");
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
             println!("METRIC attempts_per_sec={attempts_per_sec}");
             if attempts_per_sec == 0 {
                 println!("Cannot estimate match times at zero attempts per second.");
@@ -406,6 +414,7 @@ mod tests {
             zeros: 21,
             batches: 20,
             warmup_batches: 3,
+            quiet: false,
         };
 
         let config = build_bench_app_config(&args)?;
@@ -436,6 +445,7 @@ mod tests {
             zeros: 0,
             batches: 20,
             warmup_batches: 3,
+            quiet: false,
         };
 
         let config = build_bench_app_config(&args)?;
