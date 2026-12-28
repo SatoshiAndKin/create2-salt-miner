@@ -127,7 +127,7 @@ fn expected_remaining_seconds_for_score(
     expected_attempts_for_score(score).map(|expected_attempts| expected_attempts / attempts_per_sec)
 }
 
-fn expected_attempts_for_score(score: usize) -> Option<f64> {
+pub(crate) fn expected_attempts_for_score(score: usize) -> Option<f64> {
     probability_for_at_least_zero_bytes(ADDRESS_BYTES, score).map(|probability| 1.0 / probability)
 }
 
