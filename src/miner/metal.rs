@@ -13,8 +13,8 @@ use objc::rc::autoreleasepool;
 use rand::RngExt;
 
 use super::{
-    KERNEL_SRC, MiningOutcome, MiningRun, MiningStop, READBACK_INTERVAL_BATCHES, mining_outcome,
-    mk_kernel_defines, print_abi_encoded_result,
+    KERNEL_SRC, MiningOutcome, MiningRun, MiningStop, READBACK_INTERVAL_BATCHES, Worksize,
+    mining_outcome, mk_kernel_defines, print_abi_encoded_result,
 };
 use crate::{AppConfig, Display};
 
@@ -24,13 +24,13 @@ struct MetalMiner {
     queue: CommandQueue,
     pipeline: ComputePipelineState,
     solutions: Buffer,
-    worksize: u32,
+    worksize: Worksize,
     threads_per_group: NSUInteger,
 }
 
 impl MetalMiner {
     fn new(config: &AppConfig) -> Result<Self> {
-        ensure!(config.worksize > 0, "worksize must be greater than zero");
+        let worksize = Worksize::new(config.worksize)?;
         let device = Device::system_default()
             .or_else(|| Device::all().into_iter().next())
             .ok_or_eyre("no Metal device is available")?;
@@ -66,7 +66,7 @@ impl MetalMiner {
                 queue: device.new_command_queue(),
                 pipeline,
                 solutions,
-                worksize: config.worksize,
+                worksize,
                 threads_per_group,
             })
         })
@@ -92,7 +92,7 @@ impl MetalMiner {
             encoder.set_compute_pipeline_state(&self.pipeline);
             encoder.set_buffer(3, Some(&self.solutions), 0);
             let threads_per_grid = MTLSize {
-                width: NSUInteger::from(self.worksize),
+                width: NSUInteger::from(self.worksize.current),
                 height: 1,
                 depth: 1,
             };
@@ -156,11 +156,11 @@ pub(super) fn start_miner(config: AppConfig, mut display: Option<Display>) -> Re
     if !config.abi {
         println!("Preparing Metal Miner...");
     }
-    let engine = MetalMiner::new(&config)?;
+    let mut engine = MetalMiner::new(&config)?;
     let start = Instant::now();
     let mut found_list = Vec::new();
     let mut previous_display_update = Instant::now();
-    let mut completed_batches = 0_u64;
+    let mut attempts = 0_u64;
     let mut next_zeros = config.zeros;
     let mut rng = rand::rng();
     if let Some(display) = &display {
@@ -178,17 +178,19 @@ pub(super) fn start_miner(config: AppConfig, mut display: Option<Display>) -> Re
                 u32::try_from(next_zeros).context("zero-byte target does not fit in u32")?,
                 READBACK_INTERVAL_BATCHES,
             )?;
-            completed_batches = completed_batches
-                .checked_add(u64::from(READBACK_INTERVAL_BATCHES))
-                .context("completed Metal batch count overflow")?;
+            attempts = attempts
+                .checked_add(
+                    u64::from(engine.worksize.current) * u64::from(READBACK_INTERVAL_BATCHES),
+                )
+                .context("completed Metal attempt count overflow")?;
             if !config.abi && previous_display_update.elapsed() >= Duration::from_secs(1) {
                 previous_display_update = Instant::now();
-                let attempts_per_sec = f64::from(config.worksize) * completed_batches as f64
-                    / start.elapsed().as_secs_f64();
+                let attempts_per_sec = attempts as f64 / start.elapsed().as_secs_f64();
                 if let Some(display) = &mut display {
                     display.update(attempts_per_sec, next_zeros, &found_list)?;
                 }
             }
+            engine.worksize.after_readback();
             nonce_hi = nonce_hi.wrapping_add(READBACK_INTERVAL_BATCHES);
             let Some(solution) = solution else {
                 continue;
@@ -248,14 +250,14 @@ pub(super) fn benchmark_miner(
     )?;
     let elapsed_ns = start.elapsed().as_nanos();
     ensure!(elapsed_ns > 0, "Metal benchmark duration is zero");
-    let attempts = u128::from(config.worksize)
+    let attempts = u128::from(engine.worksize.current)
         .checked_mul(u128::from(batches))
         .context("Metal benchmark attempt count overflow")?;
     Ok(attempts * 1_000_000_000 / elapsed_ns)
 }
 
 pub(super) fn mine_once(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
-    let engine = MetalMiner::new(&config)?;
+    let mut engine = MetalMiner::new(&config)?;
     let start = Instant::now();
     let mut next_zeros = stop.initial_threshold(config.zeros);
     let mut best_outcome = None;
@@ -272,6 +274,7 @@ pub(super) fn mine_once(config: AppConfig, stop: MiningStop) -> Result<MiningRun
                 u32::try_from(next_zeros).context("zero-byte target does not fit in u32")?,
                 READBACK_INTERVAL_BATCHES,
             )?;
+            engine.worksize.after_readback();
             nonce_hi = nonce_hi.wrapping_add(READBACK_INTERVAL_BATCHES);
             if let Some(solution) = solution {
                 let outcome = mining_outcome(&config, &salt, solution)?;
@@ -327,7 +330,7 @@ mod tests {
             factory: [0x11; 20],
             caller: [0x22; 20],
             codehash: [0x33; 32],
-            worksize: 1,
+            worksize: Some(1),
             zeros: 0,
             one: true,
             abi: true,
@@ -379,7 +382,7 @@ mod tests {
             factory: [0x11; 20],
             caller: [0x22; 20],
             codehash: [0x33; 32],
-            worksize: 256,
+            worksize: Some(256),
             zeros: 0,
             one: true,
             abi: false,
@@ -394,7 +397,7 @@ mod tests {
             .expect("a zero-byte target accepts every candidate");
 
         assert_eq!(solution >> 32, u64::from(nonce_hi));
-        assert!((solution as u32) < config.worksize);
+        assert!((solution as u32) < engine.worksize.current);
         let salt = FixedBytes::from(salt_tail.to_le_bytes());
         let outcome = mining_outcome(&config, &salt, solution)?;
         assert_eq!(&outcome.salt[20..24], &salt_tail.to_le_bytes());

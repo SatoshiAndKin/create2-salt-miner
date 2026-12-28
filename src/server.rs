@@ -29,6 +29,7 @@ use crate::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
+    pub worksize: Option<u32>,
     pub host: String,
     pub port: u16,
     pub cache_path: PathBuf,
@@ -36,6 +37,7 @@ pub struct ServerConfig {
 
 #[derive(Debug, Clone)]
 struct ServerState {
+    worksize: Option<u32>,
     cache: Arc<Database>,
     jobs_changed: Arc<Notify>,
 }
@@ -83,7 +85,6 @@ pub struct MineRequest {
     pub caller: String,
     #[schema(example = "0x64e604787cbf194841e7b68d7cd28786f6c9a0a3ab9f8b0a0e87cb4387ab0107")]
     pub codehash: String,
-    pub worksize: Option<u32>,
     pub zeros: Option<usize>,
     pub min_runtime_secs: Option<u64>,
     /// Mining seconds before returning the best candidate, even below target.
@@ -96,7 +97,6 @@ struct NormalizedMineRequest {
     factory: String,
     caller: String,
     codehash: String,
-    worksize: u32,
     zeros: usize,
     min_runtime_secs: Option<u64>,
     max_runtime_secs: Option<u64>,
@@ -126,10 +126,15 @@ struct ErrorResponse {
 struct ApiDoc;
 
 pub async fn start_server(config: ServerConfig) -> Result<()> {
+    eyre::ensure!(
+        config.worksize != Some(0),
+        "worksize must be greater than zero"
+    );
     let cache = tokio::task::spawn_blocking(move || open_cache(&config.cache_path))
         .await
         .wrap_err("database startup task failed to join")??;
     let state = ServerState {
+        worksize: config.worksize,
         cache: Arc::new(cache),
         jobs_changed: Arc::new(Notify::new()),
     };
@@ -335,7 +340,7 @@ async fn mine_inner(
 ) -> std::result::Result<MineResponse, ServerError> {
     let normalized = normalize_request(request).map_err(ServerError::bad_request)?;
     normalized
-        .to_app_config()
+        .to_app_config(state.worksize)
         .map_err(ServerError::bad_request)?;
     let request_key = serde_json::to_string(&normalized)
         .map_err(|error| ServerError::internal(eyre!("failed to serialize request: {error}")))?;
@@ -399,7 +404,7 @@ async fn run_claimed_job(
     request_key: &str,
     normalized: &NormalizedMineRequest,
 ) -> Result<()> {
-    let config = normalized.to_app_config()?;
+    let config = normalized.to_app_config(state.worksize)?;
     let stop = normalized.stop_mode();
     let outcome = tokio::task::spawn_blocking(move || mine_once(config, stop))
         .await
@@ -467,12 +472,12 @@ fn mining_response(run: crate::miner::MiningRun) -> MineResponse {
 }
 
 impl NormalizedMineRequest {
-    fn to_app_config(&self) -> Result<AppConfig> {
+    fn to_app_config(&self, worksize: Option<u32>) -> Result<AppConfig> {
         Ok(AppConfig {
             factory: decode_fixed(&self.factory, "factory")?,
             caller: decode_fixed(&self.caller, "caller")?,
             codehash: decode_fixed(&self.codehash, "codehash")?,
-            worksize: self.worksize,
+            worksize,
             zeros: self.zeros,
             one: true,
             abi: false,
@@ -498,7 +503,6 @@ fn normalize_request(request: MineRequest) -> Result<NormalizedMineRequest> {
             .unwrap_or_else(|| DEFAULT_FACTORY.to_owned()),
         caller: request.caller,
         codehash: request.codehash,
-        worksize: request.worksize.unwrap_or(0x4400000_u32),
         zeros: request.zeros.unwrap_or(6_usize),
         min_runtime_secs,
         max_runtime_secs: request.max_runtime_secs,
@@ -670,7 +674,6 @@ mod tests {
             factory: None,
             caller: format!("0x{}", "22".repeat(20)),
             codehash: format!("0x{}", "33".repeat(32)),
-            worksize: Some(256),
             zeros: Some(6),
             min_runtime_secs: Some(30),
             max_runtime_secs: Some(20),
@@ -683,6 +686,7 @@ mod tests {
             .unwrap();
         init_cache(&cache).unwrap();
         ServerState {
+            worksize: None,
             cache: Arc::new(cache),
             jobs_changed: Arc::new(Notify::new()),
         }
@@ -712,6 +716,21 @@ mod tests {
             .insert(key.as_str(), serde_json::to_vec(&job)?.as_slice())?;
         transaction.commit()?;
         Ok(key)
+    }
+
+    #[test]
+    fn only_the_host_controls_worksize() -> Result<()> {
+        let mut wire = serde_json::to_value(request())?;
+        wire["worksize"] = serde_json::json!(71_303_168);
+        let legacy = normalize_request(serde_json::from_value(wire)?)?;
+        let current = normalize_request(request())?;
+        assert_eq!(
+            serde_json::to_string(&legacy)?,
+            serde_json::to_string(&current)?
+        );
+        assert_eq!(legacy.to_app_config(None)?.worksize, None);
+        assert_eq!(legacy.to_app_config(Some(256))?.worksize, Some(256));
+        Ok(())
     }
 
     #[test]
@@ -930,7 +949,6 @@ mod tests {
     async fn native_queued_maximum_returns_fallback_and_measured_time() -> Result<()> {
         let state = state();
         let mut input = request();
-        input.worksize = Some(1_048_576);
         input.zeros = Some(21);
         input.min_runtime_secs = None;
         input.max_runtime_secs = Some(1);
@@ -972,7 +990,7 @@ mod tests {
         assert_eq!(claimed_key, key);
         assert_eq!(claimed.min_runtime_secs, Some(30));
         assert_eq!(claimed.max_runtime_secs, Some(20));
-        let config = claimed.to_app_config()?;
+        let config = claimed.to_app_config(state.worksize)?;
         assert_eq!(config.min_runtime_secs, Some(30));
         assert_eq!(config.max_runtime_secs, Some(20));
         assert_eq!(

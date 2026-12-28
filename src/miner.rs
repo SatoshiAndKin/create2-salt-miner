@@ -8,7 +8,6 @@ use rand::RngExt;
 use std::fmt::Write;
 use std::process::ExitCode;
 use std::time::Duration;
-#[cfg(not(target_os = "macos"))]
 use std::time::Instant;
 
 use crate::{AppConfig, Display};
@@ -20,6 +19,51 @@ static KERNEL_SRC: &str = include_str!("./kernels/keccak256.cl");
 
 const CONTROL_CHARACTER: u8 = 0xff;
 pub(super) const READBACK_INTERVAL_BATCHES: u32 = 8;
+const INITIAL_WORKSIZE: u32 = 1 << 20;
+const MAX_AUTO_WORKSIZE: u32 = 1 << 24;
+
+// Use real mining work. The first readback warms the device and the second
+// measures a full interval without kernel startup or extra synchronization.
+struct Worksize {
+    current: u32,
+    automatic: bool,
+    warmed_at: Option<Instant>,
+}
+
+impl Worksize {
+    fn new(requested: Option<u32>) -> Result<Self> {
+        let current = requested.unwrap_or(INITIAL_WORKSIZE);
+        eyre::ensure!(current > 0, "worksize must be greater than zero");
+        Ok(Self {
+            current,
+            automatic: requested.is_none(),
+            warmed_at: None,
+        })
+    }
+
+    fn after_readback(&mut self) -> bool {
+        if !self.automatic {
+            return false;
+        }
+        let Some(start) = self.warmed_at.take() else {
+            self.warmed_at = Some(Instant::now());
+            return false;
+        };
+        self.automatic = false;
+        self.current = measured_worksize(start.elapsed());
+        self.current != INITIAL_WORKSIZE
+    }
+}
+
+fn measured_worksize(interval: Duration) -> u32 {
+    // Target 100 ms between checks. Round down to a power of two to
+    // keep dispatches aligned and limit long batches on shared GPUs.
+    let target = Duration::from_millis(100);
+    let estimate = u128::from(INITIAL_WORKSIZE) * target.as_nanos() / interval.as_nanos().max(1);
+    let bounded =
+        estimate.clamp(u128::from(INITIAL_WORKSIZE), u128::from(MAX_AUTO_WORKSIZE)) as u32;
+    1 << bounded.ilog2()
+}
 
 #[derive(Debug, Clone)]
 pub struct MiningOutcome {
@@ -154,7 +198,7 @@ fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result
 
     let start = Instant::now();
 
-    let worksize = config.worksize;
+    let mut worksize = Worksize::new(config.worksize)?;
 
     let mut found_list: Vec<String> = vec![];
 
@@ -180,12 +224,12 @@ fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result
         .wrap_err("failed to build OpenCL program")?;
 
     let queue = Queue::new(&context, device, None).wrap_err("failed to create OpenCL queue")?;
-    let program_queue = ProQue::new(context, queue, program, Some(worksize));
+    let program_queue = ProQue::new(context, queue, program, Some(worksize.current));
 
     let mut rng = rand::rng();
 
-    // set up variables for tracking performance
-    let mut cumulative_nonce: u64 = 0;
+    // Count attempts across changes in batch size.
+    let mut attempts: u64 = 0;
 
     let mut previous_display_update = Instant::now();
     let mut pending_batches = 0_u32;
@@ -203,7 +247,7 @@ fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result
         .build()
         .wrap_err("failed to build solutions buffer")?;
 
-    let kernel = program_queue
+    let mut kernel = program_queue
         .kernel_builder("hashMessage")
         .arg_named("message", u32::from_le_bytes(salt.0))
         .arg_named("nonce", nonce[0])
@@ -238,16 +282,14 @@ fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result
 
             if !config.abi && previous_display_update.elapsed().as_secs() >= 1 {
                 previous_display_update = Instant::now();
-                let attempts_per_sec =
-                    f64::from(worksize) * cumulative_nonce as f64 / start.elapsed().as_secs_f64();
+                let attempts_per_sec = attempts as f64 / start.elapsed().as_secs_f64();
 
                 if let Some(display) = &mut display {
                     display.update(attempts_per_sec, next_zeros, &found_list)?;
                 }
             }
 
-            // increment the cumulative nonce (does not reset after a match)
-            cumulative_nonce += 1;
+            attempts += u64::from(worksize.current);
             pending_batches += 1;
 
             if pending_batches == READBACK_INTERVAL_BATCHES {
@@ -256,6 +298,9 @@ fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result
                     .enq()
                     .wrap_err("failed to read OpenCL solutions")?;
                 pending_batches = 0;
+                if worksize.after_readback() {
+                    kernel.set_default_global_work_size(worksize.current.into());
+                }
             }
 
             // if at least one solution is found, end the loop
@@ -348,7 +393,7 @@ pub fn benchmark_miner(config: AppConfig, warmup_batches: u64, batches: u64) -> 
 
 #[cfg(not(target_os = "macos"))]
 fn benchmark_opencl_miner(config: AppConfig, warmup_batches: u64, batches: u64) -> Result<u128> {
-    let worksize = config.worksize;
+    let worksize = Worksize::new(config.worksize)?.current;
     let platform = Platform::new(
         ocl::core::default_platform().wrap_err("failed to get default OpenCL platform")?,
     );
@@ -435,7 +480,7 @@ pub fn mine_once(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
 
 #[cfg(not(target_os = "macos"))]
 fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
-    let worksize = config.worksize;
+    let mut worksize = Worksize::new(config.worksize)?;
 
     let platform = Platform::new(
         ocl::core::default_platform().wrap_err("failed to get default OpenCL platform")?,
@@ -455,7 +500,7 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
         .wrap_err("failed to build OpenCL program")?;
 
     let queue = Queue::new(&context, device, None).wrap_err("failed to create OpenCL queue")?;
-    let program_queue = ProQue::new(context, queue, program, Some(worksize));
+    let program_queue = ProQue::new(context, queue, program, Some(worksize.current));
 
     let mut rng = rand::rng();
     let mut next_zeros = stop.initial_threshold(config.zeros);
@@ -472,7 +517,7 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
         .build()
         .wrap_err("failed to build solutions buffer")?;
 
-    let kernel = program_queue
+    let mut kernel = program_queue
         .kernel_builder("hashMessage")
         .arg_named("message", u32::from_le_bytes(salt.0))
         .arg_named("nonce", nonce[0])
@@ -513,6 +558,9 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
                     .enq()
                     .wrap_err("failed to read OpenCL solutions")?;
                 pending_batches = 0;
+                if worksize.after_readback() {
+                    kernel.set_default_global_work_size(worksize.current.into());
+                }
             }
 
             if solutions[0] != 0 {
@@ -655,6 +703,24 @@ fn mk_kernel_src(config: &AppConfig) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn automatic_worksize_scales_with_device_speed() {
+        assert_eq!(measured_worksize(Duration::from_secs(1)), 1 << 20);
+        assert_eq!(measured_worksize(Duration::from_millis(12)), 1 << 23);
+        assert_eq!(measured_worksize(Duration::from_millis(4)), 1 << 24);
+        assert_eq!(measured_worksize(Duration::ZERO), 1 << 24);
+    }
+
+    #[test]
+    fn explicit_worksize_stays_fixed() -> Result<()> {
+        let mut size = Worksize::new(Some(71303168))?;
+        assert!(!size.after_readback());
+        assert!(!size.after_readback());
+        assert_eq!(size.current, 71303168);
+        assert!(Worksize::new(Some(0)).is_err());
+        Ok(())
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore = "requires an OpenCL device"]
@@ -663,7 +729,7 @@ mod tests {
             factory: [0x11; 20],
             caller: [0x22; 20],
             codehash: [0x33; 32],
-            worksize: 1,
+            worksize: Some(1),
             zeros: 0,
             one: true,
             abi: true,
