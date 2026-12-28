@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Supersede only the same branch's push, or the same PR's validation.
+  # A rerun of an older push must not cancel the latest branch validation.
   group: pr-ci-validate.yml-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.run_attempt == '1' && github.ref) || github.run_id }}
   cancel-in-progress: true
 
