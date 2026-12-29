@@ -55,9 +55,29 @@ enum JobStatus {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredJob {
+    #[serde(serialize_with = "serialize_stored_request")]
     request: NormalizedMineRequest,
     status: JobStatus,
     created_at: u64,
+}
+
+// Salty 1.0.0 reads every stored job on startup and requires this field.
+// Keep it out of request keys and let the current host choose the batch size.
+fn serialize_stored_request<S: serde::Serializer>(
+    request: &NormalizedMineRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct StoredRequest<'a> {
+        #[serde(flatten)]
+        request: &'a NormalizedMineRequest,
+        worksize: u32,
+    }
+    StoredRequest {
+        request,
+        worksize: 0x4400000,
+    }
+    .serialize(serializer)
 }
 
 impl ServerState {
@@ -734,6 +754,23 @@ mod tests {
         );
         assert_eq!(legacy.to_app_config(None)?.worksize, None);
         assert_eq!(legacy.to_app_config(Some(256))?.worksize, Some(256));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_jobs_retain_the_worksize_required_by_salty_1_0_0() -> Result<()> {
+        let state = state();
+        let request = normalize_request(request())?;
+        let key = serde_json::to_string(&request)?;
+        assert!(!key.contains("worksize"));
+        enqueue_job(&state.cache, &key, &request)?;
+        let transaction = state.cache.begin_read()?;
+        let jobs = transaction.open_table(MINE_JOBS)?;
+        let stored = jobs.get(key.as_str())?.unwrap();
+        let record: serde_json::Value = serde_json::from_slice(stored.value())?;
+        assert_eq!(record["request"]["worksize"], 0x4400000);
+        let job: StoredJob = serde_json::from_slice(stored.value())?;
+        assert_eq!(job.request.to_app_config(None)?.worksize, None);
         Ok(())
     }
 
