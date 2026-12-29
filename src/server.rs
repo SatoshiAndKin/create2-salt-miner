@@ -952,7 +952,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a native Metal or OpenCL device"]
+    #[ignore = "requires a native accelerator"]
     async fn native_queued_maximum_returns_fallback_and_measured_time() -> Result<()> {
         let state = state();
         let mut input = request();

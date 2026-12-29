@@ -35,9 +35,22 @@
 using namespace metal;
 #define THREAD thread
 #define CONSTANT constant
+#elif defined(CUDA_BACKEND)
+typedef unsigned char uchar;
+typedef unsigned int uint;
+typedef unsigned long long ulong;
+#define THREAD
+#define CONSTANT __constant__
+#define popcount __popc
 #else
 #define THREAD
 #define CONSTANT __constant
+#endif
+
+#if defined(CUDA_BACKEND)
+#define INLINE __device__ __forceinline__
+#else
+#define INLINE static inline
 #endif
 
 #define OPENCL_PLATFORM_UNKNOWN 0
@@ -58,7 +71,7 @@ typedef union _nonce_t {
 } nonce_t;
 
 #if PLATFORM == OPENCL_PLATFORM_AMD
-static inline ulong rol(const ulong x, const uint s) {
+INLINE ulong rol(const ulong x, const uint s) {
   uint2 output;
   uint2 x2 = as_uint2(x);
 
@@ -67,7 +80,7 @@ static inline ulong rol(const ulong x, const uint s) {
   return as_ulong(output);
 }
 #else
-static inline ulong rol(const ulong x, const uint s) {
+INLINE ulong rol(const ulong x, const uint s) {
   nonce_t lanes;
   lanes.uint64_t = x;
   const uint lo = lanes.uint32_t[0];
@@ -198,7 +211,7 @@ CONSTANT ulong round_constants[23] = {
   0x0000000080000001UL,
 };
 
-static inline void keccakf(THREAD ulong *a) {
+INLINE void keccakf(THREAD ulong *a) {
   ulong b[5];
   ulong t;
 
@@ -237,7 +250,7 @@ static inline void keccakf(THREAD ulong *a) {
 #undef o
 }
 
-static inline bool hasZeroBytes(THREAD uchar const *d,
+INLINE bool hasZeroBytes(THREAD uchar const *d,
                                 uint const min_zero_bytes) {
   THREAD uint const *words = (THREAD uint const *)d;
   uint zero_bytes = 0;
@@ -258,6 +271,13 @@ kernel void hashMessage(constant uint &salt_tail [[buffer(0)]],
                         constant uint &min_zeros [[buffer(2)]],
                         device atomic_uint *solutions [[buffer(3)]],
                         uint global_id [[thread_position_in_grid]]) {
+#elif defined(CUDA_BACKEND)
+extern "C" __global__ void hashMessage(uint const salt_tail, uint const nonce_hi,
+                                       uint const min_zeros, ulong *solutions,
+                                       uint const count, uint const offset) {
+  const uint global_id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (global_id >= count)
+    return;
 #else
 __kernel void hashMessage(uint const salt_tail, uint const nonce_hi,
                           uint const min_zeros,
@@ -270,6 +290,8 @@ __kernel void hashMessage(uint const salt_tail, uint const nonce_hi,
   nonce_t nonce;
 #if defined(METAL_BACKEND)
   nonce.uint32_t[0] = global_id;
+#elif defined(CUDA_BACKEND)
+  nonce.uint32_t[0] = global_id + offset;
 #else
   nonce.uint32_t[0] = get_global_id(0);
 #endif
@@ -392,6 +414,8 @@ __kernel void hashMessage(uint const salt_tail, uint const nonce_hi,
       atomic_store_explicit(&solutions[2], nonce.uint32_t[1],
                             memory_order_relaxed);
     }
+#elif defined(CUDA_BACKEND)
+    atomicExch(solutions, nonce.uint64_t);
 #else
     solutions[0] = nonce.uint64_t;
 #endif

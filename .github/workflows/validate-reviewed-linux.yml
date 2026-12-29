@@ -64,6 +64,7 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo fmt --all -- --check
           cargo check --locked
+          cargo check --locked --no-default-features --features cuda --all-targets
           cargo clippy --locked --all-targets -- -D warnings
           cargo nextest run --locked --run-ignored all
           cargo deny check
