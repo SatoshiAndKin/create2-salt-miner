@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.1.0](https://github.com/SatoshiAndKin/create2-salt-miner/compare/salty-v1.0.0...salty-v1.1.0) (2026-12-29)
+
+
+### Features
+
+* add an optional Linux CUDA backend for Salty ([a763518](https://github.com/SatoshiAndKin/create2-salt-miner/commit/a763518b4999b6c7b20b256106ab45619208fabc))
+* estimate zero-byte match times in salty bench ([3c36970](https://github.com/SatoshiAndKin/create2-salt-miner/commit/3c369701664e090df62b57521109da35283bcd1f))
+* estimate zero-byte match times in salty bench ([7740e76](https://github.com/SatoshiAndKin/create2-salt-miner/commit/7740e767ead55fa5cba8e44838f304f7fe54cfcc))
+* print only attempts per second with salty bench --quiet ([5a7ac0c](https://github.com/SatoshiAndKin/create2-salt-miner/commit/5a7ac0c5372bec3457612a08621625e46ad1e19f))
+* report the last completed batch size in mining responses ([a85cf71](https://github.com/SatoshiAndKin/create2-salt-miner/commit/a85cf71f46fee9fbe9f680c268a7543d6de4ec2c))
+* select mining worksize on the executing host ([aeac5ec](https://github.com/SatoshiAndKin/create2-salt-miner/commit/aeac5ec0beaf195d968c32767e21aea07eed639e))
+* select mining worksize on the executing host ([9470d54](https://github.com/SatoshiAndKin/create2-salt-miner/commit/9470d541ea3a76ffcfd1a3bfa2eb57be45bdc35b))
+
+
+### Bug Fixes
+
+* **ci:** provision the Windows cross target ([#14](https://github.com/SatoshiAndKin/create2-salt-miner/issues/14)) ([e987ce4](https://github.com/SatoshiAndKin/create2-salt-miner/commit/e987ce4abd73801a22bab6f59f2b62c381cf447f))
+* **deps:** update Serde and pin-project-lite ([c8f477c](https://github.com/SatoshiAndKin/create2-salt-miner/commit/c8f477c46505adf626c5de0dd0aaabdf699b871c))
+* **deps:** update Serde and pin-project-lite ([4b2f490](https://github.com/SatoshiAndKin/create2-salt-miner/commit/4b2f490efc1ae336bce5563659fe8fd260528215))
+* **deps:** use the patched URL parser required by cargo deny ([e037339](https://github.com/SatoshiAndKin/create2-salt-miner/commit/e037339069b993c654ed6c5b409baba9c3471c55))
+* keep stored mining jobs readable by Salty 1.0.0 ([ff50e9d](https://github.com/SatoshiAndKin/create2-salt-miner/commit/ff50e9dcea957017b1aae1aecadf3dd0f7e65208))
+* keep stored mining jobs readable by Salty 1.0.0 ([3435730](https://github.com/SatoshiAndKin/create2-salt-miner/commit/34357302262c5c041c60487f37525edf493ed224))
+* use the patched serde_json release ([9f43e0a](https://github.com/SatoshiAndKin/create2-salt-miner/commit/9f43e0a33eeb8d67dd9faf947e18f419116355ac))
+
 ## [1.0.0](https://github.com/SatoshiAndKin/create2-salt-miner/compare/salty-v0.3.1...salty-v1.0.0) (2026-10-26)
 
 
