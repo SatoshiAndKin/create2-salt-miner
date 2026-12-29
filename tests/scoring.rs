@@ -6,6 +6,11 @@ const SCORE_PROBE: &str = r#"
 kernel void checkScore(device const uint *inputs [[buffer(0)]],
                        device uint *outputs [[buffer(1)]],
                        uint index [[thread_position_in_grid]]) {
+#elif defined(CUDA_BACKEND)
+extern "C" __global__ void checkScore(const uint *inputs, uint *outputs, uint count) {
+  uint index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= count)
+    return;
 #else
 __kernel void checkScore(__global const uint *inputs, __global uint *outputs) {
   uint index = get_global_id(0);
@@ -39,7 +44,7 @@ fn cases() -> Vec<[u32; 5]> {
 }
 
 #[test]
-#[ignore = "requires a native Metal or OpenCL device"]
+#[ignore = "requires a native accelerator"]
 fn native_zero_byte_scoring_matches_cpu_for_all_byte_values() {
     let cases = cases();
     let mut source = String::new();
@@ -68,7 +73,28 @@ fn native_zero_byte_scoring_matches_cpu_for_all_byte_values() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+fn score_on_gpu(source: &str, cases: &[[u32; 5]]) -> Vec<u32> {
+    use cudarc::{
+        driver::{CudaContext, LaunchConfig, PushKernelArg},
+        nvrtc::compile_ptx,
+    };
+    let count = (cases.len() * THRESHOLDS) as u32;
+    let context = CudaContext::new(0).unwrap();
+    let ptx = compile_ptx(format!("#define CUDA_BACKEND 1\n{source}")).unwrap();
+    let module = context.load_module(ptx).unwrap();
+    let kernel = module.load_function("checkScore").unwrap();
+    let stream = context.new_stream().unwrap();
+    let inputs = stream.clone_htod(cases.as_flattened()).unwrap();
+    let mut outputs = stream.alloc_zeros::<u32>(count as usize).unwrap();
+    let mut args = stream.launch_builder(&kernel);
+    args.arg(&inputs).arg(&mut outputs).arg(&count);
+    // The probe only accesses the five input words and output slot for its index.
+    unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.unwrap();
+    stream.clone_dtoh(&outputs).unwrap()
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "cuda"))))]
 fn score_on_gpu(source: &str, cases: &[[u32; 5]]) -> Vec<u32> {
     use ocl::{Buffer, ProQue};
     let count = cases.len() * THRESHOLDS;

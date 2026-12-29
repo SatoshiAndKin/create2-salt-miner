@@ -8,7 +8,7 @@ Salty only searches for results better than what is already found. For example, 
 
 Salty can run for a really long time and will keep finding better salts. It is recommended to leave it running for a few hours if you're looking to find a salt that results in an efficient address.
 
-Salty is written in [Rust](https://www.rust-lang.org/) and uses [Alloy](https://github.com/alloy-rs/core) for Ethereum primitives. It uses Metal on macOS and [OpenCL](https://www.khronos.org/opencl/) on Linux and Windows.
+Salty is written in [Rust](https://www.rust-lang.org/) and uses [Alloy](https://github.com/alloy-rs/core) for Ethereum primitives. It uses Metal on macOS and [OpenCL](https://www.khronos.org/opencl/) by default on Linux and Windows. Linux also supports an optional CUDA build.
 
 On macOS, Salty uses the native Metal compute API and selects the system GPU. Apple deprecated OpenCL in macOS 10.14, and current macOS releases can expose no usable OpenCL device. Metal keeps GPU mining available on Apple silicon.
 
@@ -16,9 +16,9 @@ On Linux and Windows, OpenCL lets Salty use CPUs, GPUs, and other supported acce
 
 ## Usage
 
-Salty is currently tested on Linux, macOS, and Windows. It works with Metal GPUs on macOS and OpenCL devices on Linux and Windows.
+Salty is currently tested on Linux, macOS, and Windows. It works with Metal GPUs on macOS, OpenCL devices on Linux and Windows, and CUDA GPUs on Linux.
 
-You need Rust. Linux and Windows builds also need an OpenCL SDK. Start by cloning the repository.
+You need Rust. OpenCL builds also need an OpenCL SDK. Start by cloning the repository.
 
 ```bash
 git clone git@github.com:akshatmittal/create2-salt-miner.git
@@ -56,11 +56,30 @@ The `list` command displays the available accelerator devices and the selected d
 cargo run --release -- list
 ```
 
+### CUDA on Linux and WSL2
+
+For an NVIDIA GPU, install the CUDA driver and the CUDA 12.4 NVRTC runtime.
+On WSL2, use the Windows NVIDIA driver. Make the driver library
+`libcuda.so.1`, `libnvrtc.so.12` and its matching NVRTC builtins available
+to the Linux process. In a container, expose the GPU through the NVIDIA runtime.
+
+```bash
+cargo build --release --locked --no-default-features --features cuda
+target/release/salty list
+target/release/salty bench
+```
+
+This build uses CUDA for `list`, `bench`, local `mine` and `serve`. It selects
+the first visible CUDA device. Set `CUDA_VISIBLE_DEVICES` to select a GPU.
+The kernel compiles when a mining job starts. The benchmark excludes compilation
+and warmup. Use the same CLI arguments and `salty.toml` settings as for OpenCL.
+
 ## Features
 
 - [x] Multiple Config Sources (CLI, Config File)
 - [x] Metal Backend (macOS GPU)
 - [x] OpenCL Backend (CPU, GPU, Accelerators)
+- [x] CUDA Backend (Linux NVIDIA GPU)
 - [x] Ranking Mode (Zero Bytes)
 - [ ] Ranking Mode (Any Bytes)
 - [ ] Pattern Matching Mode
@@ -81,7 +100,7 @@ The following parameters are available when using the `mine` command.
 | `codehash` | Keccak-256 hash of the contract initialization code                  | (required parameter)                         |
 | `worksize` | Attempts per batch on the mining host | Automatic for mining, `0x4400000` for benchmarks |
 | `zeros`    | Minimum zero bytes to look for in the created contract (no stop)     | `1`                                          |
-| `remote_server` | Remote Salty HTTP server base URL used by `mine` instead of local OpenCL mining | unset                              |
+| `remote_server` | Remote Salty HTTP server base URL used by `mine` instead of local mining | unset                              |
 | `min_runtime_secs` | Mine for at least this many seconds, then return the best qualifying result found | (disabled) |
 | `max_runtime_secs` | Return the best candidate at the maximum, including a below-target candidate | (disabled) |
 

@@ -2,8 +2,6 @@ use alloy_primitives::{Address, FixedBytes, Keccak256, hex};
 use eyre::{Result, WrapErr};
 use indicatif::HumanDuration;
 #[cfg(not(target_os = "macos"))]
-use ocl::{Buffer, Context, Device, MemFlags, Platform, ProQue, Program, Queue};
-#[cfg(not(target_os = "macos"))]
 use rand::RngExt;
 use std::fmt::Write;
 use std::process::ExitCode;
@@ -12,6 +10,13 @@ use std::time::Instant;
 
 use crate::{AppConfig, Display};
 
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(all(target_os = "linux", feature = "cuda"), path = "miner/cuda.rs")]
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "cuda")),
+    path = "miner/opencl.rs"
+)]
+pub(crate) mod gpu;
 #[cfg(target_os = "macos")]
 pub(crate) mod metal;
 
@@ -187,14 +192,14 @@ pub fn start_miner(config: AppConfig, display: Option<Display>) -> Result<ExitCo
     }
     #[cfg(not(target_os = "macos"))]
     {
-        start_opencl_miner(config, display).map(|()| ExitCode::SUCCESS)
+        start_gpu_miner(config, display).map(|()| ExitCode::SUCCESS)
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result<()> {
+fn start_gpu_miner(config: AppConfig, mut display: Option<Display>) -> Result<()> {
     if !config.abi {
-        println!("Preparing OpenCL Miner...",);
+        println!("Preparing {} Miner...", gpu::NAME);
     }
 
     let start = Instant::now();
@@ -207,79 +212,23 @@ fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result
         display.start()?;
     }
 
-    let platform = Platform::new(
-        ocl::core::default_platform().wrap_err("failed to get default OpenCL platform")?,
-    );
-    let device =
-        Device::by_idx_wrap(platform, 0_usize).wrap_err("failed to get default OpenCL device")?;
-    let context = Context::builder()
-        .platform(platform)
-        .devices(device)
-        .build()
-        .wrap_err("failed to build OpenCL context")?;
-
-    let program = Program::builder()
-        .devices(device)
-        .src(mk_kernel_src(&config))
-        .build(&context)
-        .wrap_err("failed to build OpenCL program")?;
-
-    let queue = Queue::new(&context, device, None).wrap_err("failed to create OpenCL queue")?;
-    let program_queue = ProQue::new(context, queue, program, Some(worksize.current));
-
+    let mut gpu = gpu::Gpu::new(&config)?;
     let mut rng = rand::rng();
 
     // Count attempts across changes in batch size.
     let mut attempts: u64 = 0;
 
     let mut previous_display_update = Instant::now();
-    let mut pending_batches = 0_u32;
-
     let mut next_zeros: usize = config.zeros;
 
-    let mut salt = FixedBytes::<4>::random();
-    let mut nonce: [u32; 1] = rng.random();
-    let mut solutions = vec![0_u64; 1];
-    let solutions_buffer = Buffer::builder()
-        .queue(program_queue.queue().clone())
-        .flags(MemFlags::new().read_write())
-        .len(1)
-        .copy_host_slice(&solutions)
-        .build()
-        .wrap_err("failed to build solutions buffer")?;
-
-    let mut kernel = program_queue
-        .kernel_builder("hashMessage")
-        .arg_named("message", u32::from_le_bytes(salt.0))
-        .arg_named("nonce", nonce[0])
-        .arg_named("min_zeros", next_zeros as u32)
-        .arg_named("solutions", &solutions_buffer)
-        .build()
-        .wrap_err("failed to build OpenCL kernel")?;
-
     loop {
-        salt = FixedBytes::<4>::random();
-        kernel
-            .set_arg("message", u32::from_le_bytes(salt.0))
-            .wrap_err("failed to set message kernel arg")?;
+        let salt = FixedBytes::<4>::random();
+        let mut nonce: u32 = rng.random();
+        gpu.reset(0)?;
 
-        nonce = rng.random();
-        kernel
-            .set_arg("nonce", nonce[0])
-            .wrap_err("failed to set nonce kernel arg")?;
-
-        solutions[0] = 0;
-        solutions_buffer
-            .write(&solutions)
-            .enq()
-            .wrap_err("failed to reset solutions buffer")?;
-
-        // repeatedly enqueue kernel to search for new addresses
-        loop {
-            // enqueue the kernel
-            unsafe {
-                kernel.enq().wrap_err("failed to enqueue OpenCL kernel")?;
-            };
+        let mut pending_batches = 0_u32;
+        let solution = loop {
+            gpu.enqueue(worksize.current, salt, nonce, next_zeros as u32)?;
 
             if !config.abi && previous_display_update.elapsed().as_secs() >= 1 {
                 previous_display_update = Instant::now();
@@ -294,89 +243,44 @@ fn start_opencl_miner(config: AppConfig, mut display: Option<Display>) -> Result
             pending_batches += 1;
 
             if pending_batches == READBACK_INTERVAL_BATCHES {
-                solutions_buffer
-                    .read(&mut solutions)
-                    .enq()
-                    .wrap_err("failed to read OpenCL solutions")?;
+                let solution = gpu.read()?;
                 pending_batches = 0;
-                if worksize.after_readback() {
-                    kernel.set_default_global_work_size(worksize.current.into());
+                worksize.after_readback();
+                if solution != 0 {
+                    break solution;
                 }
-            }
-
-            // if at least one solution is found, end the loop
-            if solutions[0] != 0 {
-                break;
             }
 
             // if no solution has yet been found, increment the nonce
-            nonce[0] += 1;
-            kernel
-                .set_arg("nonce", nonce[0])
-                .wrap_err("failed to set nonce kernel arg")?;
+            nonce = nonce.wrapping_add(1);
+        };
+
+        let outcome = mining_outcome(&config, &salt, solution)?;
+        let zero_bytes = outcome.score;
+        let address = outcome.address;
+        if zero_bytes >= next_zeros {
+            next_zeros = zero_bytes + 1;
         }
 
-        // iterate over each solution, first converting to a fixed array
-        for &solution in &solutions {
-            if solution == 0 {
-                continue;
-            }
+        let output = format!(
+            "0x{} => {} (Score: {}, Runtime: {})",
+            hex::encode(outcome.salt),
+            address,
+            zero_bytes,
+            HumanDuration(start.elapsed()),
+        );
 
-            let solution = solution.to_le_bytes();
-
-            let mut solution_message = [0; 85];
-            solution_message[0] = CONTROL_CHARACTER;
-            solution_message[1..21].copy_from_slice(&config.factory);
-            solution_message[21..41].copy_from_slice(&config.caller);
-            solution_message[41..45].copy_from_slice(&salt[..]);
-            solution_message[45..53].copy_from_slice(&solution);
-            solution_message[53..].copy_from_slice(&config.codehash);
-
-            // create new hash object
-            let mut hash = Keccak256::new();
-
-            // update with header
-            hash.update(solution_message);
-
-            // hash the payload and get the result
-            let mut res: [u8; 32] = [0; 32];
-            hash.finalize_into(&mut res);
-
-            // get the address that results from the hash
-            let address =
-                <&Address>::try_from(&res[12..]).wrap_err("failed to derive address from hash")?;
-
-            let zero_bytes = address.iter().filter(|byte| **byte == 0).count();
-
-            if zero_bytes >= next_zeros {
-                next_zeros = zero_bytes + 1;
-                kernel
-                    .set_arg("min_zeros", next_zeros as u32)
-                    .wrap_err("failed to set min_zeros kernel arg")?;
-            }
-
-            let output = format!(
-                "0x{}{}{} => {} (Score: {}, Runtime: {})",
-                hex::encode(config.caller),
-                hex::encode(salt),
-                hex::encode(solution),
-                address,
-                zero_bytes,
-                HumanDuration(start.elapsed()),
-            );
-
-            if config.abi {
-                print_abi_encoded_result(&solution_message[21..53], address.as_slice(), zero_bytes);
-                if config.one {
-                    return Ok(());
-                }
-            }
-
-            found_list.push(output);
-
+        if config.abi {
+            print_abi_encoded_result(&outcome.salt, address.as_slice(), zero_bytes);
             if config.one {
                 return Ok(());
             }
+        }
+
+        found_list.push(output);
+
+        if config.one {
+            return Ok(());
         }
     }
 }
@@ -388,81 +292,26 @@ pub fn benchmark_miner(config: AppConfig, warmup_batches: u64, batches: u64) -> 
     }
     #[cfg(not(target_os = "macos"))]
     {
-        benchmark_opencl_miner(config, warmup_batches, batches)
+        benchmark_gpu_miner(config, warmup_batches, batches)
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn benchmark_opencl_miner(config: AppConfig, warmup_batches: u64, batches: u64) -> Result<u128> {
+fn benchmark_gpu_miner(config: AppConfig, warmup_batches: u64, batches: u64) -> Result<u128> {
     let worksize = Worksize::new(config.worksize)?.current;
-    let platform = Platform::new(
-        ocl::core::default_platform().wrap_err("failed to get default OpenCL platform")?,
-    );
-    let device =
-        Device::by_idx_wrap(platform, 0_usize).wrap_err("failed to get default OpenCL device")?;
-    let context = Context::builder()
-        .platform(platform)
-        .devices(device)
-        .build()
-        .wrap_err("failed to build OpenCL context")?;
-    let program = Program::builder()
-        .devices(device)
-        .src(mk_kernel_src(&config))
-        .build(&context)
-        .wrap_err("failed to build OpenCL program")?;
-    let queue = Queue::new(&context, device, None).wrap_err("failed to create OpenCL queue")?;
-    let program_queue = ProQue::new(context, queue, program, Some(worksize));
-
-    let mut solutions = vec![0_u64; 1];
-    let solutions_buffer = Buffer::builder()
-        .queue(program_queue.queue().clone())
-        .flags(MemFlags::new().write_only())
-        .len(1)
-        .copy_host_slice(&solutions)
-        .build()
-        .wrap_err("failed to build solutions buffer")?;
-    let kernel = program_queue
-        .kernel_builder("hashMessage")
-        .arg_named("message", 0_u32)
-        .arg_named("nonce", 0_u32)
-        .arg_named(
-            "min_zeros",
-            u32::try_from(config.zeros).wrap_err("zero-byte target does not fit in u32")?,
-        )
-        .arg_named("solutions", &solutions_buffer)
-        .build()
-        .wrap_err("failed to build OpenCL kernel")?;
-
+    let mut gpu = gpu::Gpu::new(&config)?;
+    let zeros = u32::try_from(config.zeros).wrap_err("zero-byte target does not fit in u32")?;
     for _ in 0..warmup_batches {
-        unsafe {
-            kernel.enq().wrap_err("failed to enqueue warmup kernel")?;
-        }
+        gpu.enqueue(worksize, FixedBytes::ZERO, 0, zeros)?;
     }
-    program_queue
-        .queue()
-        .finish()
-        .wrap_err("failed to finish warmup")?;
-    solutions_buffer
-        .write(&solutions)
-        .enq()
-        .wrap_err("failed to clear benchmark solutions")?;
+    gpu.read()?;
+    gpu.reset(0)?;
 
     let start = Instant::now();
     for _ in 0..batches {
-        unsafe {
-            kernel
-                .enq()
-                .wrap_err("failed to enqueue benchmark kernel")?;
-        }
+        gpu.enqueue(worksize, FixedBytes::ZERO, 0, zeros)?;
     }
-    program_queue
-        .queue()
-        .finish()
-        .wrap_err("failed to finish benchmark")?;
-    solutions_buffer
-        .read(&mut solutions)
-        .enq()
-        .wrap_err("failed to read benchmark solutions")?;
+    gpu.read()?;
     let elapsed_ns = start.elapsed().as_nanos();
     let attempts = u128::from(worksize) * u128::from(batches);
     Ok(attempts * 1_000_000_000 / elapsed_ns)
@@ -475,99 +324,40 @@ pub fn mine_once(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        mine_once_opencl(config, stop)
+        mine_once_gpu(config, stop)
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
+fn mine_once_gpu(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
     let mut worksize = Worksize::new(config.worksize)?;
 
-    let platform = Platform::new(
-        ocl::core::default_platform().wrap_err("failed to get default OpenCL platform")?,
-    );
-    let device =
-        Device::by_idx_wrap(platform, 0_usize).wrap_err("failed to get default OpenCL device")?;
-    let context = Context::builder()
-        .platform(platform)
-        .devices(device)
-        .build()
-        .wrap_err("failed to build OpenCL context")?;
-
-    let program = Program::builder()
-        .devices(device)
-        .src(mk_kernel_src(&config))
-        .build(&context)
-        .wrap_err("failed to build OpenCL program")?;
-
-    let queue = Queue::new(&context, device, None).wrap_err("failed to create OpenCL queue")?;
-    let program_queue = ProQue::new(context, queue, program, Some(worksize.current));
-
+    let mut gpu = gpu::Gpu::new(&config)?;
     let mut rng = rand::rng();
     let mut next_zeros = stop.initial_threshold(config.zeros);
     let mut best_outcome = None;
-
-    let mut salt = FixedBytes::<4>::random();
-    let mut nonce: [u32; 1] = rng.random();
-    let mut solutions = vec![0_u64; 1];
-    let solutions_buffer = Buffer::builder()
-        .queue(program_queue.queue().clone())
-        .flags(MemFlags::new().read_write())
-        .len(1)
-        .copy_host_slice(&solutions)
-        .build()
-        .wrap_err("failed to build solutions buffer")?;
-
-    let mut kernel = program_queue
-        .kernel_builder("hashMessage")
-        .arg_named("message", u32::from_le_bytes(salt.0))
-        .arg_named("nonce", nonce[0])
-        .arg_named("min_zeros", next_zeros as u32)
-        .arg_named("solutions", &solutions_buffer)
-        .build()
-        .wrap_err("failed to build OpenCL kernel")?;
-
     let start = Instant::now();
     let mut dispatched_worksize;
+
     loop {
-        salt = FixedBytes::<4>::random();
-        kernel
-            .set_arg("message", u32::from_le_bytes(salt.0))
-            .wrap_err("failed to set message kernel arg")?;
-
-        nonce = rng.random();
-        kernel
-            .set_arg("nonce", nonce[0])
-            .wrap_err("failed to set nonce kernel arg")?;
-
-        solutions[0] = 0;
-        solutions_buffer
-            .write(&solutions)
-            .enq()
-            .wrap_err("failed to reset solutions buffer")?;
+        let salt = FixedBytes::<4>::random();
+        let mut nonce: u32 = rng.random();
+        gpu.reset(0)?;
 
         let mut pending_batches = 0_u32;
-        loop {
+        let solution = loop {
             dispatched_worksize = worksize.current;
-            unsafe {
-                kernel.enq().wrap_err("failed to enqueue OpenCL kernel")?;
-            };
+            gpu.enqueue(dispatched_worksize, salt, nonce, next_zeros as u32)?;
 
             pending_batches += 1;
 
             if pending_batches == READBACK_INTERVAL_BATCHES {
-                solutions_buffer
-                    .read(&mut solutions)
-                    .enq()
-                    .wrap_err("failed to read OpenCL solutions")?;
+                let solution = gpu.read()?;
                 pending_batches = 0;
-                if worksize.after_readback() {
-                    kernel.set_default_global_work_size(worksize.current.into());
+                worksize.after_readback();
+                if solution != 0 {
+                    break solution;
                 }
-            }
-
-            if solutions[0] != 0 {
-                break;
             }
 
             if stop.reached(
@@ -576,12 +366,9 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
                 config.zeros,
             ) {
                 if pending_batches > 0 {
-                    solutions_buffer
-                        .read(&mut solutions)
-                        .enq()
-                        .wrap_err("failed to read OpenCL solutions")?;
-                    if solutions[0] != 0 {
-                        break;
+                    let solution = gpu.read()?;
+                    if solution != 0 {
+                        break solution;
                     }
                 }
                 return Ok(MiningRun {
@@ -591,43 +378,32 @@ fn mine_once_opencl(config: AppConfig, stop: MiningStop) -> Result<MiningRun> {
                 });
             }
 
-            nonce[0] += 1;
-            kernel
-                .set_arg("nonce", nonce[0])
-                .wrap_err("failed to set nonce kernel arg")?;
+            nonce = nonce.wrapping_add(1);
+        };
+
+        let outcome = mining_outcome(&config, &salt, solution)?;
+        eyre::ensure!(
+            outcome.score >= next_zeros,
+            "{} returned a solution below the requested score",
+            gpu::NAME
+        );
+        if best_outcome
+            .as_ref()
+            .is_none_or(|best| outcome.score > best.score)
+        {
+            next_zeros = outcome.score + 1;
+            best_outcome = Some(outcome);
         }
-
-        for &solution in &solutions {
-            if solution == 0 {
-                continue;
-            }
-
-            let outcome = mining_outcome(&config, &salt, solution)?;
-            eyre::ensure!(
-                outcome.score >= next_zeros,
-                "OpenCL returned a solution below the requested score"
-            );
-            if best_outcome
-                .as_ref()
-                .is_none_or(|best| outcome.score > best.score)
-            {
-                next_zeros = outcome.score + 1;
-                kernel
-                    .set_arg("min_zeros", next_zeros as u32)
-                    .wrap_err("failed to set min_zeros kernel arg")?;
-                best_outcome = Some(outcome);
-            }
-            if stop.reached(
-                start.elapsed(),
-                best_outcome.as_ref().map(|best| best.score),
-                config.zeros,
-            ) {
-                return Ok(MiningRun {
-                    worksize: dispatched_worksize,
-                    outcome: best_outcome,
-                    runtime: start.elapsed(),
-                });
-            }
+        if stop.reached(
+            start.elapsed(),
+            best_outcome.as_ref().map(|best| best.score),
+            config.zeros,
+        ) {
+            return Ok(MiningRun {
+                worksize: dispatched_worksize,
+                outcome: best_outcome,
+                runtime: start.elapsed(),
+            });
         }
     }
 }
@@ -728,8 +504,8 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    #[ignore = "requires an OpenCL device"]
-    fn opencl_scores_match_cpu_at_nonce_boundaries() -> Result<()> {
+    #[ignore = "requires the selected GPU backend"]
+    fn gpu_scores_match_cpu_at_nonce_boundaries() -> Result<()> {
         let config = AppConfig {
             factory: [0x11; 20],
             caller: [0x22; 20],
@@ -741,21 +517,7 @@ mod tests {
             min_runtime_secs: None,
             max_runtime_secs: None,
         };
-        let queue = ProQue::builder()
-            .src(mk_kernel_src(&config))
-            .dims(1_usize)
-            .build()?;
-        let solutions = Buffer::<u64>::builder()
-            .queue(queue.queue().clone())
-            .len(1)
-            .build()?;
-        let kernel = queue
-            .kernel_builder("hashMessage")
-            .arg_named("message", 0_u32)
-            .arg_named("nonce", 0_u32)
-            .arg_named("min_zeros", 0_u32)
-            .arg(&solutions)
-            .build()?;
+        let mut gpu = gpu::Gpu::new(&config)?;
         for tail in [0_u32, 0x1234_5678, u32::MAX] {
             let salt = FixedBytes::from(tail.to_le_bytes());
             let qualifying_nonce = (1_u64..100_000)
@@ -774,29 +536,26 @@ mod tests {
                 qualifying_nonce,
             ] {
                 let reference = mining_outcome(&config, &salt, nonce)?;
-                kernel.set_arg("message", tail)?;
-                kernel.set_arg("nonce", (nonce >> 32) as u32)?;
                 for threshold in 0..=reference.score + 1 {
                     // A different initial word distinguishes no write from a
                     // matching zero nonce without changing the kernel contract.
                     let initial = nonce.wrapping_add(1);
-                    solutions.write(&[initial][..]).enq()?;
-                    kernel.set_arg("min_zeros", threshold as u32)?;
-                    unsafe {
-                        kernel
-                            .cmd()
-                            .global_work_offset(nonce as u32 as usize)
-                            .enq()?;
-                    }
-                    let mut actual = [initial];
-                    solutions.read(&mut actual[..]).enq()?;
+                    gpu.reset(initial)?;
+                    gpu.enqueue_at(
+                        1,
+                        salt,
+                        (nonce >> 32) as u32,
+                        threshold as u32,
+                        nonce as u32,
+                    )?;
+                    let actual = gpu.read()?;
                     let expected = if reference.score >= threshold {
                         nonce
                     } else {
                         initial
                     };
                     assert_eq!(
-                        actual[0], expected,
+                        actual, expected,
                         "tail {tail}, nonce {nonce}, threshold {threshold}"
                     );
                 }

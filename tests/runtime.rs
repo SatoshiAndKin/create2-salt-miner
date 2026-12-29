@@ -5,7 +5,7 @@ use std::{
 };
 
 #[test]
-#[ignore = "requires a native Metal or OpenCL device"]
+#[ignore = "requires a native accelerator"]
 fn native_timed_mining_qualifies_or_returns_fallback() {
     // Qualification has no deadline: a slow OpenCL batch may exceed a short
     // maximum before it reports a target score. Test maximum precedence below.

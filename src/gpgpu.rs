@@ -1,19 +1,24 @@
 use eyre::Result;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "cuda"))))]
 use eyre::OptionExt;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "cuda"))))]
 use ocl::{
     Device, Platform,
     enums::{DeviceInfo, PlatformInfo},
 };
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+pub fn list_devices() -> Result<()> {
+    crate::miner::gpu::list_devices()
+}
 
 #[cfg(target_os = "macos")]
 pub fn list_devices() -> Result<()> {
     crate::miner::metal::list_devices()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "cuda"))))]
 pub fn list_devices() -> Result<()> {
     // Information buffer
     let mut info = vec![];
