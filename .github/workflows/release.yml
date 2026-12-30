@@ -74,12 +74,15 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
 
+      - name: Place Rust toolchain data in the shared workspace volume
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/windows-toolchain"
+          mkdir -p "$root"/{cargo,rustup,home}
+          printf 'CARGO_HOME=%s/cargo\nRUSTUP_HOME=%s/rustup\n' "$root" "$root" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.98.0
-
-      - name: Install cross and just
-        uses: taiki-e/install-action@v2
         with:
-          tool: cross,just
+          targets: x86_64-pc-windows-gnu
 
       - name: Cache Windows GNU Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -96,20 +99,21 @@ jobs:
           context: .
           file: Dockerfile.cross
           platforms: linux/amd64
-          tags: cross-custom-create-salt-miner:x86_64-pc-windows-gnu
+          tags: salty-windows-cross
           load: true
           cache-from: type=gha,scope=windows-gnu-cross-amd64,timeout=2m
 
       - name: Build the Windows GNU release
-        env:
-          WINDOWS_CROSS_IMAGE_PREBUILT: '1'
-        run: just windows
+        run: |
+          bash scripts/windows-gnu-ci.sh build --release
+          test -s target/x86_64-pc-windows-gnu/release/salty.exe
 
       - name: Upload Windows artifact
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.release-please.outputs.tag_name }}
           files: target/x86_64-pc-windows-gnu/release/salty.exe
+          fail_on_unmatched_files: true
 
   linux-pgo-bolt:
     needs: release-please

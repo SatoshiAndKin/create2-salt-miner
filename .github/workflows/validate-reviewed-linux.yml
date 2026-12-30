@@ -126,19 +126,8 @@ jobs:
           cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,scope=windows-gnu-cross-amd64,mode=max,ignore-error=true,timeout=2m' || '' }}
       - name: Check and build the Windows GNU target
         run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/windows-toolchain"
-          cargo=$(rustup which --toolchain 1.98.0 cargo)
-          test "${cargo#"$RUSTUP_HOME/toolchains/"}" != "$cargo"
-          run=(docker run --rm --user "$(id -u):$(id -g)"
-            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE"
-            --mount "type=bind,src=$root,dst=$root"
-            --workdir "$GITHUB_WORKSPACE"
-            --env "HOME=$root/home" --env CARGO_HOME --env RUSTUP_HOME
-            --env "RUSTC=${cargo%/cargo}/rustc" --env "RUSTFLAGS=-C target-cpu=x86-64"
-            --entrypoint "$cargo" salty-windows-cross)
-          "${run[@]}" check --locked --target x86_64-pc-windows-gnu
-          "${run[@]}" build --release --locked --target x86_64-pc-windows-gnu
+          bash scripts/windows-gnu-ci.sh check
+          bash scripts/windows-gnu-ci.sh build --release
           test -s target/x86_64-pc-windows-gnu/release/salty.exe
       - uses: actions/upload-artifact@v4
         with:
