@@ -4,22 +4,43 @@ runs:
   using: composite
   steps:
     - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+      id: msys2
       with:
         msystem: UCRT64
         install: mingw-w64-ucrt-x86_64-pocl
 
     - name: Run the release executable on Windows with CPU OpenCL
-      shell: msys2 {0}
+      shell: pwsh
+      env:
+        MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        POCL_DEVICES: pthread
       run: |
-        set -euo pipefail
-        cp /ucrt64/bin/OpenCL.dll .
-        OCL_ICD_FILENAMES="$(cygpath -w /ucrt64/bin/pocl.dll)"
-        export OCL_ICD_FILENAMES
-        export POCL_DEVICES=pthread
-        ./salty.exe --version
-        ./salty.exe list
-        ./salty.exe mine --factory 0x1111111111111111111111111111111111111111 \
-          --caller 0x2222222222222222222222222222222222222222 \
-          --codehash 0x3333333333333333333333333333333333333333333333333333333333333333 \
-          --zeros 1 --one --worksize 4096 --max-runtime-secs 8 | tee smoke.log
-        grep -Eq 'Score: [1-9][0-9]*' smoke.log
+        $PSNativeCommandUseErrorActionPreference = $true
+        $bin = Join-Path $env:MSYS2_LOCATION 'ucrt64\bin'
+        $pocl = (Get-Item -LiteralPath (Join-Path $bin 'pocl.dll')).FullName
+        $env:PATH = "$bin;$env:PATH"
+        Copy-Item -LiteralPath (Join-Path $bin 'OpenCL.dll') -Destination .
+
+        # The Windows loader ignores OCL_ICD_FILENAMES in elevated processes.
+        $vendors = 'HKLM:\SOFTWARE\Khronos\OpenCL\Vendors'
+        if (-not (Test-Path -LiteralPath $vendors)) {
+          New-Item -Path $vendors -Force | Out-Null
+        }
+        New-ItemProperty -LiteralPath $vendors -Name $pocl -PropertyType DWord -Value 0 | Out-Null
+        try {
+          & .\salty.exe --version
+          & .\salty.exe list
+          $arguments = @(
+            'mine', '--factory', '0x1111111111111111111111111111111111111111',
+            '--caller', '0x2222222222222222222222222222222222222222',
+            '--codehash', '0x3333333333333333333333333333333333333333333333333333333333333333',
+            '--zeros', '1', '--one', '--worksize', '4096', '--max-runtime-secs', '8'
+          )
+          $result = & .\salty.exe @arguments
+          $result | Write-Output
+          if (-not ($result -match 'Score: [1-9][0-9]*')) {
+            throw 'Salty did not report a qualifying mining result'
+          }
+        } finally {
+          Remove-ItemProperty -LiteralPath $vendors -Name $pocl
+        }
