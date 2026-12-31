@@ -1,0 +1,25 @@
+name: Test Salty on Windows
+description: Run the release executable with a CPU OpenCL device
+runs:
+  using: composite
+  steps:
+    - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+      with:
+        msystem: UCRT64
+        install: mingw-w64-ucrt-x86_64-pocl
+
+    - name: Run the release executable on Windows with CPU OpenCL
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        cp /ucrt64/bin/OpenCL.dll .
+        OCL_ICD_FILENAMES="$(cygpath -w /ucrt64/bin/pocl.dll)"
+        export OCL_ICD_FILENAMES
+        export POCL_DEVICES=pthread
+        ./salty.exe --version
+        ./salty.exe list
+        ./salty.exe mine --factory 0x1111111111111111111111111111111111111111 \
+          --caller 0x2222222222222222222222222222222222222222 \
+          --codehash 0x3333333333333333333333333333333333333333333333333333333333333333 \
+          --zeros 1 --one --worksize 4096 --max-runtime-secs 8 | tee smoke.log
+        grep -Eq 'Score: [1-9][0-9]*' smoke.log

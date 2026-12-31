@@ -5,25 +5,17 @@ on:
     branches: [main]
   schedule:
     - cron: '23 */6 * * *'
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - release-please-config.json
-      - scripts/publish-release.sh
-      - scripts/windows-gnu-ci.sh
-      - Dockerfile.cross
-      - OpenCL.def
 
 concurrency:
-  group: release-${{ github.event.pull_request.number || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: salty-release
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   release-please:
-    if: github.repository == 'SatoshiAndKin/create2-salt-miner' && github.event_name != 'pull_request'
+    if: github.repository == 'SatoshiAndKin/create2-salt-miner'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -112,12 +104,12 @@ jobs:
 
   windows:
     needs: release-please
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.release-please.outputs.release_id != '') }}
+    if: needs.release-please.outputs.release_id != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.commit || github.sha }}
+          ref: ${{ needs.release-please.outputs.commit }}
           persist-credentials: false
 
       - name: Place Rust toolchain data in the shared workspace volume
@@ -166,29 +158,15 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           name: salty-windows
 
-      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
-        with:
-          msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-pocl
-
-      - name: Run the release executable on Windows with CPU OpenCL
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-          cp /ucrt64/bin/OpenCL.dll .
-          export OCL_ICD_FILENAMES="$(cygpath -w /ucrt64/bin/pocl.dll)"
-          export POCL_DEVICES=pthread
-          ./salty.exe --version
-          ./salty.exe list
-          ./salty.exe mine --factory 0x1111111111111111111111111111111111111111 \
-            --caller 0x2222222222222222222222222222222222222222 \
-            --codehash 0x3333333333333333333333333333333333333333333333333333333333333333 \
-            --zeros 1 --one --worksize 4096 --max-runtime-secs 8 | tee smoke.log
-          grep -Eq 'Score: [1-9][0-9]*' smoke.log
+      - uses: ./.github/actions/windows-smoke
 
   linux-pgo-bolt:
     needs: release-please
