@@ -1,7 +1,9 @@
 {
   "packages": {
     ".": {
-      "release-type": "rust"
+      "release-type": "rust",
+      "draft": true,
+      "force-tag-creation": true
     }
   }
 }

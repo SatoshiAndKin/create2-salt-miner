@@ -83,7 +83,7 @@ jobs:
             ${{ runner.temp }}/linux-pgo-target/x86_64-unknown-linux-gnu/release/salty
             ${{ runner.temp }}/linux-pgo-target/pgo-profiles/*.profdata
 
-  windows-cross:
+  windows-build:
     if: github.repository == 'SatoshiAndKin/create2-salt-miner'
     runs-on:
       group: ski-ci-public-tests
@@ -134,3 +134,25 @@ jobs:
           name: windows-gnu
           path: target/x86_64-pc-windows-gnu/release/salty.exe
           if-no-files-found: error
+
+  windows-cross:
+    if: ${{ always() && github.repository == 'SatoshiAndKin/create2-salt-miner' }}
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Require the Windows release build
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.windows-build.result }}
+        run: test "$BUILD_RESULT" = success
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-gnu
+
+      - uses: ./.github/actions/windows-smoke

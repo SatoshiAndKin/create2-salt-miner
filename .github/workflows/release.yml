@@ -3,20 +3,57 @@ name: Release
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '23 */6 * * *'
+
+concurrency:
+  group: salty-release
+  cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   release-please:
+    if: github.repository == 'SatoshiAndKin/create2-salt-miner'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+      tag_name: ${{ steps.draft.outputs.tag_name }}
+      commit: ${{ steps.draft.outputs.commit }}
     steps:
+      - name: Find an unfinished Salty release
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" |
+            jq -rs '[.[][] | select(.draft and (.tag_name | test("^salty-v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | min_by(.id) | .tag_name // empty')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - uses: googleapis/release-please-action@v4
         id: release
+        if: steps.pending.outputs.tag == ''
+
+      - name: Select the draft for this run
+        id: draft
+        if: steps.pending.outputs.tag != '' || steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.pending.outputs.tag || steps.release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" |
+            jq -ces --arg tag "$RELEASE_TAG" '[.[][] | select(.draft and .tag_name == $tag)] | if length == 1 then .[0] else error("expected one draft release") end')
+          commit=$(jq -er '.target_commitish | select(test("^[0-9a-f]{40}$"))' <<< "$draft")
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$commit"
+          release_id=$(jq -er .id <<< "$draft")
+          printf 'commit=%s\nrelease_id=%s\ntag_name=%s\n' \
+            "$commit" "$release_id" "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         if: steps.release.outputs.pr
@@ -67,12 +104,13 @@ jobs:
 
   windows:
     needs: release-please
-    if: needs.release-please.outputs.release_created
+    if: needs.release-please.outputs.release_id != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit }}
+          persist-credentials: false
 
       - name: Place Rust toolchain data in the shared workspace volume
         run: |
@@ -108,16 +146,31 @@ jobs:
           bash scripts/windows-gnu-ci.sh build --release
           test -s target/x86_64-pc-windows-gnu/release/salty.exe
 
-      - name: Upload Windows artifact
-        uses: softprops/action-gh-release@v2
+      - name: Upload Windows artifact for validation
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.release-please.outputs.tag_name }}
-          files: target/x86_64-pc-windows-gnu/release/salty.exe
-          fail_on_unmatched_files: true
+          name: salty-windows
+          path: target/x86_64-pc-windows-gnu/release/salty.exe
+          if-no-files-found: error
+
+  windows-smoke:
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: salty-windows
+
+      - uses: ./.github/actions/windows-smoke
 
   linux-pgo-bolt:
     needs: release-please
-    if: needs.release-please.outputs.release_created
+    if: needs.release-please.outputs.release_id != ''
     runs-on: ubuntu-latest
     env:
       ENABLE_BOLT: ${{ vars.ENABLE_BOLT || '0' }}
@@ -125,7 +178,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@1.98.0
 
@@ -208,14 +262,41 @@ jobs:
           fi
 
       - name: Upload Linux PGO artifact
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.release-please.outputs.tag_name }}
-          files: ${{ steps.pgo_artifact.outputs.path }}
+          name: salty-linux
+          path: ${{ steps.pgo_artifact.outputs.path }}
+          if-no-files-found: error
 
       - name: Upload Linux BOLT artifact (optional)
         if: steps.bolt_artifact.outputs.path != ''
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.release-please.outputs.tag_name }}
-          files: ${{ steps.bolt_artifact.outputs.path }}
+          name: salty-linux-bolt
+          path: ${{ steps.bolt_artifact.outputs.path }}
+          if-no-files-found: error
+
+  publish:
+    needs: [release-please, windows-smoke, linux-pgo-bolt]
+    if: needs.release-please.outputs.release_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: salty-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify both required assets and publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-please.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RELEASE_COMMIT: ${{ needs.release-please.outputs.commit }}
+        run: bash scripts/publish-release.sh dist
