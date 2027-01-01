@@ -136,7 +136,7 @@ jobs:
           if-no-files-found: error
 
   windows-cross:
-    if: ${{ always() && github.repository == 'SatoshiAndKin/create2-salt-miner' }}
+    if: ${{ !cancelled() && github.repository == 'SatoshiAndKin/create2-salt-miner' }}
     needs: windows-build
     runs-on: windows-2025
     timeout-minutes: 20
